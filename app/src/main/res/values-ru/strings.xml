@@ -43,6 +43,9 @@
     <string name="settings_tile_summary">Переключатель фонового режима в быстрых настройках, как у VPN</string>
     <string name="settings_tile_already">Плитка уже добавлена</string>
     <string name="settings_diagnostics">Диагностика</string>
+    <string name="settings_battery">Ограничения батареи</string>
+    <string name="settings_battery_unrestricted">Нет ограничений: система не закрывает приложение в фоне</string>
+    <string name="settings_battery_restricted">Включены: система может закрывать приложение в фоне. Нажмите, чтобы отключить</string>
     <string name="settings_crash_log">Журнал сбоев</string>
     <string name="settings_crash_log_summary">Почему приложение остановилось в прошлый раз</string>
     <string name="settings_crash_log_empty">Сбоев пока не записано</string>
@@ -68,6 +71,7 @@
     <string name="diag_low_memory_pending">мало памяти (уровень %1$d), страница обновится на следующем треке</string>
     <string name="diag_closed_user">экран закрыт пользователем</string>
     <string name="diag_closed_system">экран закрыт системой</string>
+    <string name="diag_fgs_blocked">фоновый плеер заблокирован Android (запуск из фона)</string>
     <string name="exit_self">приложение закрылось само</string>
     <string name="exit_signaled">убито сигналом</string>
     <string name="exit_low_memory">нехватка памяти</string>
