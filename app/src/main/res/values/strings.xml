@@ -44,6 +44,9 @@
     <string name="settings_tile_summary">A background mode switch in quick settings, like a VPN toggle</string>
     <string name="settings_tile_already">The tile is already added</string>
     <string name="settings_diagnostics">Diagnostics</string>
+    <string name="settings_battery">Battery restrictions</string>
+    <string name="settings_battery_unrestricted">Unrestricted: the system won\'t stop the app in the background</string>
+    <string name="settings_battery_restricted">Restricted: the system may kill the app in the background. Tap to allow</string>
     <string name="settings_crash_log">Crash log</string>
     <string name="settings_crash_log_summary">Why the app stopped last time</string>
     <string name="settings_crash_log_empty">No crashes recorded</string>
@@ -70,6 +73,7 @@
     <string name="diag_low_memory_pending">low memory (level %1$d), page will refresh on the next track</string>
     <string name="diag_closed_user">screen closed by the user</string>
     <string name="diag_closed_system">screen closed by the system</string>
+    <string name="diag_fgs_blocked">background player blocked by Android (started from background)</string>
     <string name="exit_self">the app exited by itself</string>
     <string name="exit_signaled">killed by a signal</string>
     <string name="exit_low_memory">out of memory</string>

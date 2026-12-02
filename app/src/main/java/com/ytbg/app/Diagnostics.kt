@@ -14,12 +14,19 @@ import java.util.Date
 object Diagnostics {
     private const val KEY_EVENT = "diag_event"
     private const val KEY_CRASH = "diag_crash"
+    private const val MAX_EVENTS = 5
+    private const val MAX_EXITS = 3
 
-    /** Remembers the latest notable event, e.g. the page process crashing or low memory. */
+    /** Remembers the latest notable events, e.g. the page process crashing or low memory. */
     fun note(context: Context, text: String) {
-        context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE).edit()
-            .putString(KEY_EVENT, "${time(System.currentTimeMillis())} $text")
-            .commit()
+        val prefs = context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
+        val entry = "${time(System.currentTimeMillis())} $text"
+        val previous = prefs.getString(KEY_EVENT, null)
+            ?.lines()
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val updated = (listOf(entry) + previous).take(MAX_EVENTS).joinToString("\n")
+        prefs.edit().putString(KEY_EVENT, updated).commit()
     }
 
     /** Stores uncaught exceptions before the process goes down, then lets the system handle them. */
@@ -41,21 +48,49 @@ object Diagnostics {
     /** A multi-line summary for the dialog, or null when there is nothing to show. */
     fun report(context: Context): String? {
         val prefs = context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
-        val lines = listOfNotNull(
-            prefs.getString(KEY_CRASH, null)?.let { context.getString(R.string.diag_crash, it) },
-            prefs.getString(KEY_EVENT, null)?.let { context.getString(R.string.diag_event, it) },
-            lastProcessExit(context)?.let { context.getString(R.string.diag_process, it) },
-        )
+        val lines = mutableListOf<String>()
+        prefs.getString(KEY_CRASH, null)?.let { lines.add(context.getString(R.string.diag_crash, it)) }
+        prefs.getString(KEY_EVENT, null)
+            ?.lines()
+            ?.filter { it.isNotBlank() }
+            ?.forEach { lines.add(context.getString(R.string.diag_event, it)) }
+        lastProcessExits(context).forEach { lines.add(context.getString(R.string.diag_process, it)) }
         return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
     }
 
-    /** Android 11+ keeps the reason the previous process ended (low memory, crash, killed...). */
-    private fun lastProcessExit(context: Context): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val manager = context.getSystemService(ActivityManager::class.java) ?: return null
-        val exit = manager.getHistoricalProcessExitReasons(context.packageName, 0, 1).firstOrNull() ?: return null
-        return "${time(exit.timestamp)} ${reasonName(context, exit.reason)}" +
-            (exit.description?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+    /** Android 11+ keeps the reasons the previous processes ended (low memory, crash, killed...). */
+    private fun lastProcessExits(context: Context): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return emptyList()
+        return manager.getHistoricalProcessExitReasons(context.packageName, 0, MAX_EXITS).map { exit ->
+            val details = mutableListOf<String>()
+            if (exit.reason == ApplicationExitInfo.REASON_SIGNALED && exit.status > 0) {
+                details.add(signalName(exit.status))
+            }
+            importanceName(exit.importance)?.let { details.add(it) }
+            if (exit.rss > 0) details.add("rss ${exit.rss / 1024}MB")
+            exit.description?.takeIf { it.isNotBlank() }?.let { details.add(it) }
+            val suffix = details.takeIf { it.isNotEmpty() }?.joinToString(", ", " (", ")") ?: ""
+            "${time(exit.timestamp)} ${reasonName(context, exit.reason)}$suffix"
+        }
+    }
+
+    private fun signalName(signal: Int): String = when (signal) {
+        6 -> "SIGABRT"
+        9 -> "SIGKILL"
+        11 -> "SIGSEGV"
+        15 -> "SIGTERM"
+        else -> "sig $signal"
+    }
+
+    private fun importanceName(importance: Int): String? = when (importance) {
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "fg"
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "fg-service"
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE -> "visible"
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_PERCEPTIBLE -> "perceptible"
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_SERVICE -> "service"
+        ActivityManager.RunningAppProcessInfo.IMPORTANCE_CACHED -> "cached"
+        else -> null
     }
 
     private fun reasonName(context: Context, reason: Int): String = when (reason) {

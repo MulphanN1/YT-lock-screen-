@@ -91,6 +91,12 @@
 
         <Preference
             app:iconSpaceReserved="false"
+            app:key="battery_optimization"
+            app:summary="@string/settings_battery_restricted"
+            app:title="@string/settings_battery" />
+
+        <Preference
+            app:iconSpaceReserved="false"
             app:key="crash_log"
             app:summary="@string/settings_crash_log_summary"
             app:title="@string/settings_crash_log" />

@@ -6,7 +6,8 @@ object Scripts {
         PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
 
     /** Tells the page whether anyone can see it: the ambient glow does no work while hidden. */
-    fun visible(visible: Boolean): String = "window.__ytbgVisible=$visible;"
+    fun visible(visible: Boolean): String =
+        "window.__ytbgVisible=$visible;if(window.__ytbgSetVisible)window.__ytbgSetVisible($visible);"
 
     /** Ambient glow intensity, 0..1. */
     fun ambientStrength(strength: Float): String = "window.__ytbgAmbientStrength=$strength;"
@@ -72,11 +73,84 @@ object Scripts {
   // Catches anything the events miss; events cover the rest, so this can be slow.
   setInterval(report, 5000);
 
+  // m.youtube.com often starts autoplay muted with a "Tap to unmute" overlay even when
+  // WebView allows unmuted autoplay. Dismiss the overlay and unmute unless an ad is playing
+  // or the user explicitly muted the player.
+  var UNMUTE_SEL = '.ytp-unmute,.ytp-unmute-button,.ytp-muted-autoplay-button,.ytm-muted-autoplay-overlay button';
+  var UNMUTE_TEXT = /^\s*(включить звук|нажмите,?\s*чтобы включить звук|unmute|tap to unmute)\s*$/i;
+  var userMuted = false;
+  var lastUnmuteVid = '';
+  document.addEventListener('click', function (e) {
+    if (!e.isTrusted) return;
+    var t = e.target && e.target.closest && e.target.closest('.ytp-mute-button');
+    if (!t) return;
+    var v = document.querySelector('video');
+    if (v) userMuted = !v.muted;
+  }, true);
+
+  function isVisible(el) {
+    if (!el) return false;
+    var s = getComputedStyle(el);
+    return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
+  }
+
+  function findUnmuteButton(player) {
+    var btn = document.querySelector(UNMUTE_SEL);
+    if (btn && isVisible(btn)) return btn;
+    if (!player) return null;
+    var buttons = player.querySelectorAll('button');
+    for (var i = 0; i < buttons.length; i++) {
+      var b = buttons[i];
+      if (!isVisible(b)) continue;
+      var label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
+      if (UNMUTE_TEXT.test(label.trim())) return b;
+    }
+    return null;
+  }
+
+  function unmute() {
+    var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+    if (player && player.classList.contains('ad-showing')) return;
+    var id = new URLSearchParams(location.search).get('v') || '';
+    if (id !== lastUnmuteVid) {
+      lastUnmuteVid = id;
+      userMuted = false;
+    }
+    var v = document.querySelector('video');
+    var btn = findUnmuteButton(player);
+    if (btn) {
+      userMuted = false;
+      try { btn.click(); } catch (e) {}
+    }
+    if (userMuted || !v) return;
+    if (!v.muted && v.volume > 0 && !(btn && isVisible(btn))) return;
+    try {
+      if (player && player.isMuted && player.isMuted() && player.unMute) player.unMute();
+      if (player && player.getVolume && player.getVolume() === 0 && player.setVolume) player.setVolume(100);
+    } catch (e) {}
+    if (v.muted) v.muted = false;
+    if (v.volume === 0) v.volume = 1;
+    // If YouTube's overlay refused a synthetic click, hide it once audio is actually unmuted.
+    if (btn && !v.muted && isVisible(btn)) {
+      btn.style.display = 'none';
+    }
+  }
+
+  function scheduleUnmute() {
+    unmute();
+    setTimeout(unmute, 250);
+    setTimeout(unmute, 800);
+  }
+  ['play', 'playing', 'loadedmetadata', 'canplay']
+    .forEach(function (n) { document.addEventListener(n, scheduleUnmute, true); });
+  document.addEventListener('volumechange', unmute, true);
+
   // "Video paused. Continue watching?": YouTube asks after a long time without touches.
   // Keep its idle clock fresh, and confirm the dialog if it still shows up.
   var CONFIRM = /^\s*(да|продолжить|продолжить просмотр|yes|continue|continue watching)\s*[.!]?\s*$/i;
   setInterval(function () {
     window._lact = Date.now();
+    unmute();
     var dialogs = document.querySelectorAll(
       'yt-confirm-dialog-renderer,ytm-confirm-dialog-renderer,tp-yt-paper-dialog,ytm-dialog,[role="dialog"]');
     for (var i = 0; i < dialogs.length; i++) {
@@ -233,7 +307,8 @@ object Scripts {
     send(null);
   }
 
-  setInterval(function () {
+  var timer = null;
+  function tick() {
     if (!window.__ytbgVisible) return;
     if (location.pathname.indexOf('/watch') !== 0 || document.fullscreenElement) return hide();
     var v = document.querySelector('.html5-video-player video') || document.querySelector('video');
@@ -275,7 +350,17 @@ object Scripts {
     }
     var opacity = String(strength());
     if (!shown || box.style.opacity !== opacity) { box.style.opacity = opacity; shown = true; }
-  }, 150);
+  }
+
+  window.__ytbgSetVisible = function (visible) {
+    if (visible) {
+      if (!timer) timer = setInterval(tick, 150);
+    } else {
+      if (timer) { clearInterval(timer); timer = null; }
+      hide();
+    }
+  };
+  if (window.__ytbgVisible) timer = setInterval(tick, 150);
 })();
 """
 
@@ -313,7 +398,8 @@ object Scripts {
 })();
 """
 
-    const val PLAY = "(function(){var v=document.querySelector('video');if(v)v.play();})();"
+    const val PLAY =
+        "(function(){var v=document.querySelector('video');if(!v)return;var p=document.querySelector('.html5-video-player');if(!p||!p.classList.contains('ad-showing')){v.muted=false;if(v.volume===0)v.volume=1;}v.play();})();"
 
     const val PAUSE = "(function(){var v=document.querySelector('video');if(v)v.pause();})();"
 

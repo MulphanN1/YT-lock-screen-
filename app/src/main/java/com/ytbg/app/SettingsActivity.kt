@@ -2,12 +2,17 @@ package com.ytbg.app
 
 import android.app.StatusBarManager
 import android.appwidget.AppWidgetManager
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.Intent
 import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -74,11 +79,45 @@ class SettingsActivity : AppCompatActivity() {
                 addTile()
                 true
             }
+            findPreference<Preference>("battery_optimization")?.setOnPreferenceClickListener {
+                openBatterySettings()
+                true
+            }
             findPreference<Preference>("crash_log")?.setOnPreferenceClickListener {
                 showCrashLog()
                 true
             }
             findPreference<Preference>("version")?.summary = getString(R.string.settings_version, appVersion())
+        }
+
+        override fun onResume() {
+            super.onResume()
+            updateBatterySummary()
+        }
+
+        private fun updateBatterySummary() {
+            val pref = findPreference<Preference>("battery_optimization") ?: return
+            val power = requireContext().getSystemService(PowerManager::class.java)
+            val unrestricted = power?.isIgnoringBatteryOptimizations(requireContext().packageName) == true
+            pref.setSummary(
+                if (unrestricted) R.string.settings_battery_unrestricted else R.string.settings_battery_restricted,
+            )
+        }
+
+        private fun openBatterySettings() {
+            val context = requireContext()
+            val intents = listOf(
+                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null)),
+            )
+            for (intent in intents) {
+                try {
+                    startActivity(intent)
+                    return
+                } catch (e: ActivityNotFoundException) {
+                    // Try the next fallback.
+                }
+            }
         }
 
         private fun appVersion(): String {
