@@ -596,6 +596,17 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         if (PlayerBridge.info.playing && !PlaybackService.isShowing) PlaybackService.start(this)
     }
 
+    override fun onPause() {
+        // Start the foreground service while still in the foreground if a video is playing or loading,
+        // so turning the screen off immediately never leaves playback unprotected on Android 12+.
+        if (enabled && !PlaybackService.isShowing &&
+            (PlayerBridge.info.playing || webView.url?.contains("/watch") == true)
+        ) {
+            PlaybackService.start(this)
+        }
+        super.onPause()
+    }
+
     override fun onStop() {
         started = false
         webView.evaluateJavascript(Scripts.visible(false), null)
@@ -762,7 +773,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         private const val IDLE_SUSPEND_MS = 60_000L
 
         /** In the background the page is replaced by a fresh one after this many videos. */
-        private const val FRESH_PAGE_VIDEOS = 15
+        private const val FRESH_PAGE_VIDEOS = 10
 
         /** Repeated "memory critical" signals reload the page at most this often. */
         private const val FRESH_LOAD_INTERVAL_MS = 2 * 60_000L

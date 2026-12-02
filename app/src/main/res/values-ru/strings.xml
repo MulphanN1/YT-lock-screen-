@@ -81,7 +81,7 @@
     <string name="exit_init_failure">ошибка запуска</string>
     <string name="exit_permission_change">смена разрешений</string>
     <string name="exit_excessive_resources">слишком много ресурсов</string>
-    <string name="exit_user_requested">stopped by the user</string>
+    <string name="exit_user_requested">остановлено пользователем</string>
     <string name="exit_user_stopped">остановлено пользователем (пользователь ОС)</string>
     <string name="exit_dependency_died">умерла зависимость</string>
     <string name="exit_other">другая причина (система)</string>

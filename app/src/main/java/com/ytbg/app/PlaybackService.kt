@@ -65,6 +65,14 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     private val main = Handler(Looper.getMainLooper())
     private val loader: ExecutorService = Executors.newSingleThreadExecutor()
 
+    /** Keeps CPU and Wi-Fi awake across track changes, buffering and fresh page loads. */
+    private val releaseLocks = Runnable {
+        if (!PlayerBridge.info.playing) {
+            wakeLock?.takeIf { it.isHeld }?.release()
+            wifiLock?.takeIf { it.isHeld }?.release()
+        }
+    }
+
     /** Cover of the current track; [artworkKey] is the video it belongs to. */
     private var artworkKey: String? = null
     private var artwork: Bitmap? = null
@@ -230,6 +238,9 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
     private fun hide() {
         isShowing = false
+        main.removeCallbacks(releaseLocks)
+        wakeLock?.takeIf { it.isHeld }?.release()
+        wifiLock?.takeIf { it.isHeld }?.release()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -277,9 +288,12 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
             .build()
 
     private fun updateLocks(playing: Boolean) {
+        main.removeCallbacks(releaseLocks)
         if (playing) {
             wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
             wifiLock?.takeIf { !it.isHeld }?.acquire()
+        } else if (isShowing) {
+            main.postDelayed(releaseLocks, LOCK_RELEASE_DELAY_MS)
         } else {
             wakeLock?.takeIf { it.isHeld }?.release()
             wifiLock?.takeIf { it.isHeld }?.release()
@@ -354,6 +368,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
             val track = fetchTrack(videoId)
             main.post {
                 if (loadingTrack == videoId) loadingTrack = null
+                if (tracks.size >= MAX_CACHED_TRACKS) tracks.clear()
                 tracks[videoId] = track
                 if (track.title != null) onPlaybackChanged(PlayerBridge.info)
             }
@@ -439,6 +454,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         }
         val r = width * radius
         Canvas(result).drawRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), r, r, paint)
+        if (scaled !== source) scaled.recycle()
         return result
     }
 
@@ -588,6 +604,8 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         private const val NOTIFICATION_ID = 1
         private const val BROWSER_ROOT = "root"
         private const val WAKE_LOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
+        private const val LOCK_RELEASE_DELAY_MS = 60_000L
+        private const val MAX_CACHED_TRACKS = 200
         private const val FOCUS_GUARD_MS = 2000L
         private const val NETWORK_TIMEOUT_MS = 10_000
         private const val MAX_ARTWORK_WIDTH = 480
@@ -622,6 +640,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
                 )
             } catch (e: IllegalStateException) {
                 // Started from the background on Android 12+: retried when the app is visible again.
+                Diagnostics.note(context, context.getString(R.string.diag_fgs_blocked))
             }
         }
 
