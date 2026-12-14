@@ -18,6 +18,9 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,6 +33,7 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -79,6 +83,29 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var adBlock = true
     private var ambient = true
     private var ambientStrength = 0.55f
+    private var networkRecovery = true
+
+    /** Network Watchdog state: recovers stalled playback after tunnels, metro or weak signal. */
+    private var networkOffline = false
+    private var recoverOnNetworkReturn = false
+    private var mainFrameError = false
+    private var lastStallReloadAt = 0L
+    private var stallReloadCountForVideo = 0
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            handler.post { onNetworkStateChanged() }
+        }
+
+        override fun onLost(network: Network) {
+            handler.post { onNetworkStateChanged() }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            handler.post { onNetworkStateChanged() }
+        }
+    }
 
     /**
      * Ambient lighting in the header: the colours of the top of the video from left to right
@@ -204,6 +231,8 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         adBlock = Prefs.isAdBlockEnabled(this)
         ambient = Prefs.isAmbientEnabled(this)
         ambientStrength = Prefs.ambientStrength(this)
+        networkRecovery = Prefs.isNetworkRecoveryEnabled(this)
+        registerNetworkCallback()
         glowColors = IntArray(3) { ContextCompat.getColor(this, R.color.header_bg) }
         glowTint.colors = glowColors.copyOf()
         findViewById<View>(R.id.header).background = LayerDrawable(arrayOf(glowTint, glowFade))
@@ -282,6 +311,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                mainFrameError = false
                 url?.let {
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
@@ -290,6 +320,14 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                 // A fresh page has lost the skip segments: load them again for the next video.
                 lastVideoId = null
                 videosSinceLoad = 0
+            }
+
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                super.onReceivedError(view, request, error)
+                if (request.isForMainFrame && (isWatchUrl(request.url.toString()) || lastWatchUrl != null)) {
+                    mainFrameError = true
+                    if (networkRecovery) recoverOnNetworkReturn = true
+                }
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -330,7 +368,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     trackSignIn(Uri.parse(it))
                 }
                 if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
-                view.evaluateJavascript(Scripts.visible(started) + Scripts.ambientStrength(ambientStrength), null)
+                view.evaluateJavascript(
+                    Scripts.visible(started) +
+                        Scripts.ambientStrength(ambientStrength) +
+                        Scripts.networkRecovery(networkRecovery),
+                    null,
+                )
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
@@ -503,10 +546,17 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             lastVideoId = null
             PlayerBridge.info.videoId?.let { onVideoChanged(it) }
         }
+        val newNetRecovery = Prefs.isNetworkRecoveryEnabled(this)
+        if (newNetRecovery != networkRecovery) {
+            networkRecovery = newNetRecovery
+            webView.evaluateJavascript(Scripts.networkRecovery(networkRecovery), null)
+            if (!networkRecovery) recoverOnNetworkReturn = false
+        }
     }
 
     private fun onVideoChanged(videoId: String) {
         lastVideoId = videoId
+        stallReloadCountForVideo = 0
         webView.url?.takeIf(::isWatchUrl)?.let { lastWatchUrl = it }
         // Between tracks a reload is barely noticeable. Without a memory warning it is done only unseen.
         videosSinceLoad++
@@ -787,8 +837,91 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         )
     }
 
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            cm.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = true
+            networkOffline = !hasInternet()
+        } catch (e: Exception) {
+            // Some OEM builds throw SecurityException when registering a default callback.
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        networkCallbackRegistered = false
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        try {
+            cm.unregisterNetworkCallback(networkCallback)
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun hasInternet(): Boolean {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun onNetworkStateChanged() {
+        if (isDestroyed || isFinishing) return
+        val online = hasInternet()
+        if (!online) {
+            if (!networkOffline) {
+                networkOffline = true
+                if (PlayerBridge.info.playing) recoverOnNetworkReturn = true
+            }
+            return
+        }
+        if (networkOffline) {
+            networkOffline = false
+            if (networkRecovery && (recoverOnNetworkReturn || mainFrameError || PlayerBridge.info.playing)) {
+                recoverOnNetworkReturn = false
+                handler.postDelayed({ triggerNetworkRecovery() }, NETWORK_SETTLE_DELAY_MS)
+            }
+        }
+    }
+
+    private fun triggerNetworkRecovery() {
+        if (isDestroyed || isFinishing || !networkRecovery || !hasInternet()) return
+        val brokenPage = mainFrameError || webView.url?.startsWith("chrome-error://") == true
+        if (brokenPage) {
+            mainFrameError = false
+            wake()
+            if (loadFresh()) {
+                Diagnostics.note(this, getString(R.string.diag_network_recovered))
+            }
+            return
+        }
+        if (isWatchUrl(webView.url) || lastWatchUrl != null) {
+            wake()
+            webView.evaluateJavascript(Scripts.RECOVER_NETWORK, null)
+            Diagnostics.note(this, getString(R.string.diag_network_recovered))
+        }
+    }
+
+    private fun handlePlaybackStalled(reason: String) {
+        if (isDestroyed || isFinishing || !networkRecovery) return
+        if (!hasInternet()) {
+            recoverOnNetworkReturn = true
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastStallReloadAt < STALL_RELOAD_COOLDOWN_MS) return
+        if (stallReloadCountForVideo >= MAX_STALL_RELOADS_PER_VIDEO) return
+        lastStallReloadAt = now
+        stallReloadCountForVideo++
+        wake()
+        if (loadFresh()) {
+            Diagnostics.note(this, getString(R.string.diag_stalled_reloaded, reason))
+        }
+    }
+
     override fun onDestroy() {
         Diagnostics.note(this, getString(if (isFinishing) R.string.diag_closed_user else R.string.diag_closed_system))
+        unregisterNetworkCallback()
         handler.removeCallbacksAndMessages(null)
         PlayerBridge.removeListener(this)
         if (PlayerBridge.controller === this) PlayerBridge.controller = null
@@ -812,6 +945,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun pause() {
         if (isDestroyed || isFinishing) return
+        recoverOnNetworkReturn = false
         wake()
         webView.evaluateJavascript(Scripts.PAUSE, null)
     }
@@ -901,6 +1035,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
             handler.post { if (!isDestroyed && !isFinishing) setHeaderGlow(parsed) }
         }
+
+        /** Called by the JS Network Watchdog when buffer nudging failed and a fresh load is needed. */
+        @JavascriptInterface
+        fun onPlaybackStalled(reason: String) {
+            handler.post { handlePlaybackStalled(reason) }
+        }
     }
 
     companion object {
@@ -926,6 +1066,13 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
         /** Delay initial background update check so first WebView load stays unobstructed. */
         private const val UPDATE_CHECK_DELAY_MS = 2_500L
+
+        /** Wait briefly after connectivity returns so DNS/routing settles after leaving a tunnel. */
+        private const val NETWORK_SETTLE_DELAY_MS = 1_200L
+
+        /** Guardrails against reload storms on persistently flaky connections. */
+        private const val STALL_RELOAD_COOLDOWN_MS = 25_000L
+        private const val MAX_STALL_RELOADS_PER_VIDEO = 3
 
         /** Parses the array built by the page script's state(); null when there is no player. */
         private fun parsePlaybackState(json: String?): PlaybackInfo? {

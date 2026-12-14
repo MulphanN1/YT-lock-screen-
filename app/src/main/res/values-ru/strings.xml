@@ -28,6 +28,8 @@
     <string name="settings_low_quality_summary">Когда экран выключен или приложение свёрнуто, следующие треки играют в минимальном качестве: меньше трафика и батареи, звук тот же</string>
     <string name="settings_resume">Продолжать с места остановки</string>
     <string name="settings_resume_summary">При запуске открывается последний трек с той же секунды</string>
+    <string name="settings_network_recovery">Восстанавливать после обрыва сети</string>
+    <string name="settings_network_recovery_summary">Автоматически продолжает музыку, если буфер завис в метро или при плохой связи</string>
     <string name="settings_skip">Пропуски</string>
     <string name="settings_sponsorblock">Пропускать лишнее (SponsorBlock)</string>
     <string name="settings_sponsorblock_summary">Сам перематывает разговоры в клипах, рекламу спонсоров и другое по базе SponsorBlock</string>
@@ -94,6 +96,8 @@
     <string name="diag_closed_user">экран закрыт пользователем</string>
     <string name="diag_closed_system">экран закрыт системой</string>
     <string name="diag_fgs_blocked">фоновый плеер заблокирован Android (запуск из фона)</string>
+    <string name="diag_network_recovered">сеть вернулась, воспроизведение восстановлено</string>
+    <string name="diag_stalled_reloaded">буфер завис (%1$s), трек перезапущен</string>
     <string name="exit_self">приложение закрылось само</string>
     <string name="exit_signaled">убито сигналом</string>
     <string name="exit_low_memory">нехватка памяти</string>

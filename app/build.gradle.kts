@@ -21,7 +21,7 @@ val releaseKey: Map<String, String> = run {
 }
 val hasReleaseKey = releaseKey.size == 4 && rootProject.file(releaseKey.getValue("storeFile")).exists()
 
-val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 63
+val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 64
 
 android {
     namespace = "com.ytbg.app"
@@ -32,7 +32,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = maxOf(4, buildNumber)
-        versionName = "1.2.0"
+        versionName = "1.3.0"
         buildConfigField("int", "BUILD_NUMBER", "$buildNumber")
     }
 

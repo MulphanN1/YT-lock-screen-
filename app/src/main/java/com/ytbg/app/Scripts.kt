@@ -14,6 +14,9 @@ object Scripts {
     /** Ambient glow intensity, 0..1. */
     fun ambientStrength(strength: Float): String = "window.__ytbgAmbientStrength=$strength;"
 
+    /** Enables or disables automatic stall / network-drop recovery on the page. */
+    fun networkRecovery(enabled: Boolean): String = "window.__ytbgNetRecovery=$enabled;"
+
     /**
      * Injected into every page at document start. Makes the page believe it is always
      * visible (so YouTube does not pause itself) and reports play/pause state to Android.
@@ -233,6 +236,123 @@ object Scripts {
       if (t >= s.list[i][0] && t < s.list[i][1] - 0.5) { v.currentTime = s.list[i][1]; return; }
     }
   }, true);
+
+  // Network Watchdog: recovers playback stalled after tunnels, metro or weak signal.
+  if (window.__ytbgNetRecovery === undefined) window.__ytbgNetRecovery = true;
+  window.__ytbgUserPaused = false;
+  var lastUserClickAt = 0;
+  document.addEventListener('click', function (e) {
+    if (e.isTrusted) lastUserClickAt = Date.now();
+  }, true);
+
+  var stallTimer = null, stallRetries = 0, stallTime = 0, netCheckTimer = null;
+  function clearStall() {
+    if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+  }
+  function notifyStalled(reason) {
+    try {
+      if (window.YTBG && window.YTBG.onPlaybackStalled) window.YTBG.onPlaybackStalled(reason || 'stalled');
+    } catch (e) {}
+  }
+  function nudgeVideo(v) {
+    try {
+      var retry = document.querySelector('.ytp-error button,.ytp-offline-slate button,ytm-offline-slate button');
+      if (retry && isVisible(retry)) retry.click();
+    } catch (e) {}
+    if (!v) return;
+    try {
+      if (!v.error && isFinite(v.currentTime) && v.currentTime > 0.15) {
+        v.currentTime = v.currentTime - 0.05;
+      }
+      var p = v.play && v.play();
+      if (p && p.catch) p.catch(function () {});
+      var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+      if (player && player.playVideo) player.playVideo();
+    } catch (e) {}
+  }
+  function scheduleStallCheck(v, delayMs) {
+    clearStall();
+    stallTime = v ? v.currentTime : 0;
+    stallTimer = setTimeout(function () {
+      stallTimer = null;
+      if (!window.__ytbgNetRecovery || window.__ytbgUserPaused) return;
+      var cur = getVideo();
+      if (!cur || cur.ended) return;
+      if (cur.paused && !cur.error) return;
+      var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+      if (player && player.classList.contains('ad-showing')) return;
+      if (!cur.error && Math.abs(cur.currentTime - stallTime) > 0.25 && cur.readyState >= 3) {
+        stallRetries = 0;
+        return;
+      }
+      if (!cur.error && stallRetries === 0) {
+        stallRetries = 1;
+        nudgeVideo(cur);
+        scheduleStallCheck(cur, 6500);
+      } else {
+        stallRetries = 0;
+        notifyStalled(cur.error ? 'error' : 'stalled');
+      }
+    }, delayMs);
+  }
+  document.addEventListener('play', function (e) {
+    if (!(e.target instanceof HTMLVideoElement)) return;
+    window.__ytbgUserPaused = false;
+    clearStall();
+    stallRetries = 0;
+  }, true);
+  document.addEventListener('playing', function (e) {
+    if (!(e.target instanceof HTMLVideoElement)) return;
+    window.__ytbgUserPaused = false;
+    clearStall();
+    stallRetries = 0;
+  }, true);
+  document.addEventListener('pause', function (e) {
+    if (!(e.target instanceof HTMLVideoElement)) return;
+    clearStall();
+    if (Date.now() - lastUserClickAt < 700) window.__ytbgUserPaused = true;
+  }, true);
+  document.addEventListener('ended', function (e) {
+    if (!(e.target instanceof HTMLVideoElement)) return;
+    clearStall();
+    stallRetries = 0;
+  }, true);
+  ['waiting', 'stalled', 'error'].forEach(function (n) {
+    document.addEventListener(n, function (e) {
+      var v = e.target;
+      if (!(v instanceof HTMLVideoElement)) return;
+      if (!window.__ytbgNetRecovery || window.__ytbgUserPaused || v.ended) return;
+      if (v.paused && n !== 'error') return;
+      if (n === 'error') {
+        stallRetries = 1;
+        scheduleStallCheck(v, 1500);
+      } else if (!stallTimer) {
+        scheduleStallCheck(v, 5500);
+      }
+    }, true);
+  });
+
+  window.__ytbgRecoverNetwork = function () {
+    if (!window.__ytbgNetRecovery || window.__ytbgUserPaused) return;
+    if (netCheckTimer) { clearTimeout(netCheckTimer); netCheckTimer = null; }
+    var v = getVideo();
+    if (!v) {
+      if (videoId()) notifyStalled('no_video');
+      return;
+    }
+    if (v.ended) return;
+    var t0 = v.currentTime;
+    nudgeVideo(v);
+    netCheckTimer = setTimeout(function () {
+      netCheckTimer = null;
+      if (!window.__ytbgNetRecovery || window.__ytbgUserPaused) return;
+      var cur = getVideo();
+      if (!cur || cur.ended) return;
+      if (cur.paused || cur.error || Math.abs(cur.currentTime - t0) < 0.25) {
+        notifyStalled('network_return');
+      }
+    }, 4500);
+  };
 })();
 """
 
@@ -514,9 +634,11 @@ object Scripts {
 """
 
     const val PLAY =
-        "(function(){var v=document.querySelector('video');if(!v)return;var p=document.querySelector('.html5-video-player');if(!p||!p.classList.contains('ad-showing')){v.muted=false;if(v.volume===0)v.volume=1;}v.play();})();"
+        "(function(){window.__ytbgUserPaused=false;var v=document.querySelector('video');if(!v)return;var p=document.querySelector('.html5-video-player');if(!p||!p.classList.contains('ad-showing')){v.muted=false;if(v.volume===0)v.volume=1;}v.play();})();"
 
-    const val PAUSE = "(function(){var v=document.querySelector('video');if(v)v.pause();})();"
+    const val PAUSE = "(function(){window.__ytbgUserPaused=true;var v=document.querySelector('video');if(v)v.pause();})();"
+
+    const val RECOVER_NETWORK = "if(window.__ytbgRecoverNetwork)window.__ytbgRecoverNetwork();"
 
     /** Polled from Android as a fallback for the JavaScript interface. */
     const val STATE = "(window.__ytbgState && document.querySelector('video')) ? window.__ytbgState() : null"

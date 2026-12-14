@@ -38,6 +38,13 @@
             app:key="resume_playback"
             app:summary="@string/settings_resume_summary"
             app:title="@string/settings_resume" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:iconSpaceReserved="false"
+            app:key="network_recovery"
+            app:summary="@string/settings_network_recovery_summary"
+            app:title="@string/settings_network_recovery" />
     </PreferenceCategory>
 
     <PreferenceCategory

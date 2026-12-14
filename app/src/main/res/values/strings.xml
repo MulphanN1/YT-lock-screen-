@@ -29,6 +29,8 @@
     <string name="settings_low_quality_summary">While the screen is off or the app is in the background, the next tracks play at the lowest video quality: less data and battery, same sound</string>
     <string name="settings_resume">Resume where you left off</string>
     <string name="settings_resume_summary">Opens the last track at the same second on launch</string>
+    <string name="settings_network_recovery">Recover after network drops</string>
+    <string name="settings_network_recovery_summary">Automatically nudges or reloads stalled playback after tunnels, metro or weak signal</string>
     <string name="settings_skip">Skipping</string>
     <string name="settings_sponsorblock">Skip filler (SponsorBlock)</string>
     <string name="settings_sponsorblock_summary">Skips talking in music videos, sponsor reads and more, using the SponsorBlock database</string>
@@ -96,6 +98,8 @@
     <string name="diag_closed_user">screen closed by the user</string>
     <string name="diag_closed_system">screen closed by the system</string>
     <string name="diag_fgs_blocked">background player blocked by Android (started from background)</string>
+    <string name="diag_network_recovered">network returned, playback recovered</string>
+    <string name="diag_stalled_reloaded">playback stalled (%1$s), track reloaded</string>
     <string name="exit_self">the app exited by itself</string>
     <string name="exit_signaled">killed by a signal</string>
     <string name="exit_low_memory">out of memory</string>

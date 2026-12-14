@@ -13,6 +13,7 @@ object Prefs {
     const val KEY_AMBIENT_STRENGTH = "ambient_strength"
     const val KEY_LOW_QUALITY = "low_quality_background"
     const val KEY_RESUME = "resume_playback"
+    const val KEY_NETWORK_RECOVERY = "network_recovery"
     const val KEY_SPONSOR_BLOCK = "sponsorblock"
     const val KEY_SPONSOR_CATEGORIES = "sponsorblock_categories"
     private const val KEY_LAST_URL = "last_url"
@@ -43,6 +44,9 @@ object Prefs {
     fun isLowQualityInBackground(context: Context): Boolean = prefs(context).getBoolean(KEY_LOW_QUALITY, true)
 
     fun isResumeEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_RESUME, true)
+
+    fun isNetworkRecoveryEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_NETWORK_RECOVERY, true)
 
     fun isSponsorBlockEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_SPONSOR_BLOCK, true)
 
