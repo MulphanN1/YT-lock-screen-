@@ -17,6 +17,9 @@ object Prefs {
     const val KEY_SPONSOR_CATEGORIES = "sponsorblock_categories"
     private const val KEY_LAST_URL = "last_url"
     private const val KEY_LAST_POSITION = "last_position_ms"
+    private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
+    private const val KEY_DISMISSED_UPDATE_BUILD = "dismissed_update_build"
+    private const val KEY_LATEST_KNOWN_BUILD = "latest_known_build"
 
     /** Keep in sync with the defaultValue in settings.xml. */
     val DEFAULT_SPONSOR_CATEGORIES = setOf("sponsor", "selfpromo", "interaction", "music_offtopic")
@@ -57,4 +60,22 @@ object Prefs {
     fun lastPlaybackUrl(context: Context): String? = prefs(context).getString(KEY_LAST_URL, null)
 
     fun lastPlaybackPosition(context: Context): Long = prefs(context).getLong(KEY_LAST_POSITION, 0)
+
+    fun lastUpdateCheckAt(context: Context): Long = prefs(context).getLong(KEY_LAST_UPDATE_CHECK, 0L)
+
+    fun setLastUpdateCheckAt(context: Context, timeMs: Long) {
+        prefs(context).edit().putLong(KEY_LAST_UPDATE_CHECK, timeMs).apply()
+    }
+
+    fun dismissedUpdateBuild(context: Context): Int = prefs(context).getInt(KEY_DISMISSED_UPDATE_BUILD, 0)
+
+    fun setDismissedUpdateBuild(context: Context, buildNumber: Int) {
+        prefs(context).edit().putInt(KEY_DISMISSED_UPDATE_BUILD, buildNumber).apply()
+    }
+
+    fun latestKnownBuild(context: Context): Int = prefs(context).getInt(KEY_LATEST_KNOWN_BUILD, 0)
+
+    fun setLatestKnownBuild(context: Context, buildNumber: Int) {
+        prefs(context).edit().putInt(KEY_LATEST_KNOWN_BUILD, buildNumber).apply()
+    }
 }

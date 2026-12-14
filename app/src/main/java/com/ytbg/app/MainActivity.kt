@@ -57,6 +57,7 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONException
+import java.io.File
 
 class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.Listener {
 
@@ -159,8 +160,21 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
+    private var pendingInstallApk: File? = null
+
     private val notificationPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    private val installPermission =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+            val apk = pendingInstallApk
+            pendingInstallApk = null
+            if (apk != null && apk.exists() &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls())
+            ) {
+                AppUpdater.installApk(this, apk, ::requestInstallPermission)
+            }
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -221,6 +235,20 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(urlFromIntent(intent) ?: resumeUrl() ?: HOME_URL)
         }
+
+        AppUpdater.cleanupOldDownloads(this)
+        handler.postDelayed(
+            {
+                if (!isDestroyed && !isFinishing) {
+                    AppUpdater.checkIfDue(this) { release ->
+                        if (!isDestroyed && !isFinishing && started) {
+                            AppUpdater.showUpdateDialog(this, release, allowSkip = true, ::requestInstallPermission)
+                        }
+                    }
+                }
+            },
+            UPDATE_CHECK_DELAY_MS,
+        )
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -615,6 +643,15 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
     }
 
+    private fun requestInstallPermission(apkFile: File) {
+        pendingInstallApk = apkFile
+        try {
+            installPermission.launch(AppUpdater.unknownSourcesIntent(this))
+        } catch (e: ActivityNotFoundException) {
+            pendingInstallApk = null
+        }
+    }
+
     private fun applyBackgroundMode(on: Boolean, animate: Boolean) {
         enabled = on
         webView.keepPlayingInBackground = on
@@ -886,6 +923,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
         /** Consecutive renderer crashes within this window trigger backoff and cache clear. */
         private const val RENDERER_CRASH_WINDOW_MS = 60_000L
+
+        /** Delay initial background update check so first WebView load stays unobstructed. */
+        private const val UPDATE_CHECK_DELAY_MS = 2_500L
 
         /** Parses the array built by the page script's state(); null when there is no player. */
         private fun parsePlaybackState(json: String?): PlaybackInfo? {

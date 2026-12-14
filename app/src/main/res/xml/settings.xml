@@ -114,6 +114,12 @@
 
         <Preference
             app:iconSpaceReserved="false"
+            app:key="check_update"
+            app:summary="@string/settings_check_update_summary"
+            app:title="@string/settings_check_update" />
+
+        <Preference
+            app:iconSpaceReserved="false"
             app:title="@string/settings_privacy">
             <intent
                 android:action="android.intent.action.VIEW"

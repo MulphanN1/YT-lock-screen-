@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -27,6 +28,7 @@ import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.io.File
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -58,6 +60,21 @@ class SettingsActivity : AppCompatActivity() {
 
     class SettingsFragment : PreferenceFragmentCompat() {
 
+        private var pendingInstallApk: File? = null
+        private var checkingUpdate = false
+
+        private val installPermission =
+            registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+                val apk = pendingInstallApk
+                pendingInstallApk = null
+                val host = activity as? AppCompatActivity ?: return@registerForActivityResult
+                if (apk != null && apk.exists() &&
+                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || host.packageManager.canRequestPackageInstalls())
+                ) {
+                    AppUpdater.installApk(host, apk, ::requestInstallPermission)
+                }
+            }
+
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
             // Same file as Prefs, so the app reads what is changed here.
             preferenceManager.sharedPreferencesName = Prefs.FILE
@@ -87,12 +104,66 @@ class SettingsActivity : AppCompatActivity() {
                 showCrashLog()
                 true
             }
-            findPreference<Preference>("version")?.summary = getString(R.string.settings_version, appVersion())
+            findPreference<Preference>("version")?.summary =
+                getString(R.string.settings_version_build, appVersion(), AppUpdater.CURRENT_BUILD)
+            findPreference<Preference>("check_update")?.setOnPreferenceClickListener {
+                checkForUpdates()
+                true
+            }
         }
 
         override fun onResume() {
             super.onResume()
             updateBatterySummary()
+            updateCheckSummary()
+        }
+
+        private fun updateCheckSummary() {
+            val pref = findPreference<Preference>("check_update") ?: return
+            val context = requireContext()
+            val latest = Prefs.latestKnownBuild(context)
+            pref.summary = when {
+                checkingUpdate -> getString(R.string.settings_update_checking)
+                latest > AppUpdater.CURRENT_BUILD -> getString(R.string.settings_update_available_summary, latest)
+                else -> getString(R.string.settings_check_update_summary)
+            }
+        }
+
+        private fun checkForUpdates() {
+            if (checkingUpdate) return
+            checkingUpdate = true
+            updateCheckSummary()
+            val context = requireContext()
+            AppUpdater.checkNow(context) { result ->
+                if (!isAdded) return@checkNow
+                checkingUpdate = false
+                updateCheckSummary()
+                when (result) {
+                    is AppUpdater.CheckResult.Available -> {
+                        val host = activity as? AppCompatActivity ?: return@checkNow
+                        AppUpdater.showUpdateDialog(host, result.release, allowSkip = false, ::requestInstallPermission)
+                    }
+                    AppUpdater.CheckResult.UpToDate -> Toast.makeText(
+                        requireContext(),
+                        getString(R.string.settings_update_up_to_date, AppUpdater.CURRENT_BUILD),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    AppUpdater.CheckResult.Failed -> Toast.makeText(
+                        requireContext(),
+                        R.string.settings_update_failed,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }
+        }
+
+        private fun requestInstallPermission(apkFile: File) {
+            pendingInstallApk = apkFile
+            try {
+                installPermission.launch(AppUpdater.unknownSourcesIntent(requireContext()))
+            } catch (e: ActivityNotFoundException) {
+                pendingInstallApk = null
+            }
         }
 
         private fun updateBatterySummary() {
