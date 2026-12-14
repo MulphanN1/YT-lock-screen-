@@ -2,6 +2,7 @@ package com.ytbg.app
 
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
 import org.json.JSONArray
 import java.net.HttpURLConnection
 import java.net.URL
@@ -22,48 +23,70 @@ object SponsorBlock {
     val VIDEO_ID = Regex("[A-Za-z0-9_-]{11}")
 
     private const val API = "https://sponsor.ajay.app/api/skipSegments/"
-    private const val TIMEOUT_MS = 10_000
+    private const val TIMEOUT_MS = 6_000
+    private const val MAX_CACHE_SIZE = 150
 
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    /** Main thread only. */
-    private val cache = HashMap<String, List<Segment>>()
+    /** Bounded LRU cache. */
+    private val cache = LruCache<String, List<Segment>>(MAX_CACHE_SIZE)
+
+    /** Deduplicates concurrent lookups for the same key, main thread only. */
+    private val inFlight = HashMap<String, MutableList<(List<Segment>) -> Unit>>()
 
     /** Looks up the segments of [videoId] and calls [callback] on the main thread. */
     fun segments(videoId: String, categories: Set<String>, callback: (List<Segment>) -> Unit) {
         if (!VIDEO_ID.matches(videoId) || categories.isEmpty()) return
         val key = videoId + categories.sorted().joinToString(",", ":")
-        cache[key]?.let {
+        cache.get(key)?.let {
             callback(it)
             return
         }
+        inFlight[key]?.let { waiters ->
+            waiters.add(callback)
+            return
+        }
+        inFlight[key] = mutableListOf(callback)
         executor.execute {
             val result = fetch(videoId, categories)
             main.post {
-                cache[key] = result
-                callback(result)
+                val waiters = inFlight.remove(key).orEmpty()
+                // Only cache authoritative responses (HTTP 200 / 404); retry after transient network errors.
+                if (result != null) {
+                    cache.put(key, result)
+                    waiters.forEach { it(result) }
+                }
             }
         }
     }
 
-    private fun fetch(videoId: String, categories: Set<String>): List<Segment> = try {
-        val prefix = MessageDigest.getInstance("SHA-256")
-            .digest(videoId.toByteArray())
-            .joinToString("") { "%02x".format(it) }
-            .take(4)
-        val categoryParam = URLEncoder.encode(JSONArray(categories.toList()).toString(), "UTF-8")
-        val connection = URL("$API$prefix?categories=$categoryParam").openConnection() as HttpURLConnection
-        connection.connectTimeout = TIMEOUT_MS
-        connection.readTimeout = TIMEOUT_MS
-        // 404 simply means that no video with this prefix has segments.
-        if (connection.responseCode != HttpURLConnection.HTTP_OK) {
-            emptyList()
-        } else {
-            parse(connection.inputStream.bufferedReader().use { it.readText() }, videoId)
+    /** Returns segments, an empty list on HTTP 404, or null on network/server failure. */
+    private fun fetch(videoId: String, categories: Set<String>): List<Segment>? {
+        var connection: HttpURLConnection? = null
+        return try {
+            val prefix = MessageDigest.getInstance("SHA-256")
+                .digest(videoId.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+                .take(4)
+            val categoryParam = URLEncoder.encode(JSONArray(categories.toList()).toString(), "UTF-8")
+            connection = (URL("$API$prefix?categories=$categoryParam").openConnection() as HttpURLConnection).apply {
+                connectTimeout = TIMEOUT_MS
+                readTimeout = TIMEOUT_MS
+            }
+            when (connection.responseCode) {
+                HttpURLConnection.HTTP_OK ->
+                    parse(connection.inputStream.bufferedReader().use { it.readText() }, videoId)
+                HttpURLConnection.HTTP_NOT_FOUND ->
+                    emptyList()
+                else ->
+                    null
+            }
+        } catch (e: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
         }
-    } catch (e: Exception) {
-        emptyList()
     }
 
     private fun parse(json: String, videoId: String): List<Segment> {

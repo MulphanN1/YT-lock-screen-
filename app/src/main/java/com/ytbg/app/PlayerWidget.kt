@@ -27,10 +27,14 @@ class PlayerWidget : AppWidgetProvider() {
         fun update(context: Context, state: State?) {
             if (state == current) return
             current = state
-            val manager = AppWidgetManager.getInstance(context)
-            val component = ComponentName(context, PlayerWidget::class.java)
-            if (manager.getAppWidgetIds(component).isEmpty()) return
-            manager.updateAppWidget(component, views(context, state))
+            try {
+                val manager = AppWidgetManager.getInstance(context)
+                val component = ComponentName(context, PlayerWidget::class.java)
+                if (manager.getAppWidgetIds(component).isEmpty()) return
+                manager.updateAppWidget(component, views(context, state))
+            } catch (e: Exception) {
+                // System launcher / widget host may reject updates while restarting.
+            }
         }
 
         private fun views(context: Context, state: State?): RemoteViews =

@@ -17,8 +17,12 @@ data class PlaybackInfo(
     val updatedAt: Long = 0,
 ) {
     /** Where playback should be now if it kept going since the last report. */
-    fun expectedPosition(now: Long = SystemClock.elapsedRealtime()): Long =
-        if (playing) positionMs + (now - updatedAt) else positionMs
+    fun expectedPosition(now: Long = SystemClock.elapsedRealtime()): Long {
+        if (!playing) return positionMs.coerceAtLeast(0L)
+        val elapsed = (now - updatedAt).coerceAtLeast(0L)
+        val estimated = (positionMs + elapsed).coerceAtLeast(0L)
+        return if (durationMs > 0L) estimated.coerceAtMost(durationMs) else estimated
+    }
 
     /** True when only the position moved as expected, i.e. nothing worth redrawing. */
     fun sameTrackAndState(other: PlaybackInfo): Boolean =
@@ -54,15 +58,19 @@ object PlayerBridge {
         fun onBackgroundModeChanged(enabled: Boolean) {}
     }
 
+    @Volatile
     var controller: Controller? = null
 
+    @Volatile
     var info = PlaybackInfo()
         private set
 
     /** True when the last pause did not come from any of our own commands. */
+    @Volatile
     var lastPauseByPage = false
         private set
 
+    @Volatile
     private var lastCommandAt = 0L
 
     /** Pauses the player, remembering that this pause was ours and not the page's. */

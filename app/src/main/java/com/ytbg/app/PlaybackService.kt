@@ -5,8 +5,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -25,6 +27,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.LruCache
 import android.support.v4.media.MediaBrowserCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
@@ -46,6 +49,7 @@ import java.net.URL
 import java.net.URLEncoder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 
 /**
@@ -63,7 +67,16 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     private var wifiLock: WifiManager.WifiLock? = null
 
     private val main = Handler(Looper.getMainLooper())
-    private val loader: ExecutorService = Executors.newSingleThreadExecutor()
+    private val loader: ExecutorService = Executors.newFixedThreadPool(2)
+
+    /** Pauses playback immediately when wired/Bluetooth headphones disconnect. */
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && PlayerBridge.info.playing) {
+                PlayerBridge.pause()
+            }
+        }
+    }
 
     /** Keeps CPU and Wi-Fi awake across track changes, buffering and fresh page loads. */
     private val releaseLocks = Runnable {
@@ -74,6 +87,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     }
 
     /** Cover of the current track; [artworkKey] is the video it belongs to. */
+    @Volatile
     private var artworkKey: String? = null
     private var artwork: Bitmap? = null
 
@@ -81,9 +95,18 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     private var artworkSmall: Bitmap? = null
     private var artworkBig: Bitmap? = null
 
-    /** Title and channel from YouTube's oEmbed API, per video id (main thread only). */
-    private val tracks = HashMap<String, Track>()
+    /** Small LRU cache of prepared artwork bundles so Previous/repeat is instant. */
+    private val artworkCache = LruCache<String, ArtworkBundle>(MAX_CACHED_ARTWORK)
+
+    /** Title and channel from YouTube's oEmbed API, per video id (bounded LRU). */
+    private val tracks = LruCache<String, Track>(MAX_CACHED_TRACKS)
     private var loadingTrack: String? = null
+
+    @Volatile
+    private var latestVideoId: String? = null
+
+    private var lastMetadataKey: MetadataKey? = null
+    private var lastNotificationKey: NotificationKey? = null
 
     private lateinit var audioManager: AudioManager
     private var hasFocus = false
@@ -148,10 +171,22 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ytbg:playback").apply {
             setReferenceCounted(false)
         }
-        @Suppress("DEPRECATION")
-        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ytbg:playback")
-            .apply { setReferenceCounted(false) }
+        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+            ?.createWifiLock(wifiMode, "ytbg:playback")
+            ?.apply { setReferenceCounted(false) }
+
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         PlayerBridge.addListener(this)
         render(PlayerBridge.info)
@@ -185,28 +220,49 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         }
         // Every start must promote the service to foreground, even if it is already running.
         render(PlayerBridge.info)
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            buildNotification(PlayerBridge.info),
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            } else {
-                0
-            },
-        )
-        isShowing = true
+        if (!promoteForeground(PlayerBridge.info)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         // A media button can start the service after the app was closed: nothing to play then.
         if (PlayerBridge.controller == null) hide()
         return START_NOT_STICKY
+    }
+
+    private fun promoteForeground(info: PlaybackInfo): Boolean {
+        return try {
+            val notification = buildNotification(info)
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    0
+                },
+            )
+            isShowing = true
+            lastNotificationKey = notificationKey(info)
+            true
+        } catch (e: Exception) {
+            isShowing = false
+            Diagnostics.note(this, getString(R.string.diag_fgs_blocked))
+            false
+        }
     }
 
     @SuppressLint("MissingPermission")
     override fun onPlaybackChanged(info: PlaybackInfo) {
         render(info)
         PlayerWidget.update(this, PlayerWidget.State(title(info), artist(info), info.playing, artworkSmall))
-        if (isShowing && NotificationManagerCompat.from(this).areNotificationsEnabled()) {
-            NotificationManagerCompat.from(this).notify(NOTIFICATION_ID, buildNotification(info))
+        if (!isShowing) return
+        val key = notificationKey(info)
+        if (key == lastNotificationKey) return
+        val notifications = NotificationManagerCompat.from(this)
+        if (notifications.areNotificationsEnabled()) {
+            lastNotificationKey = key
+            notifications.notify(NOTIFICATION_ID, buildNotification(info))
         }
     }
 
@@ -217,6 +273,12 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
     override fun onDestroy() {
         isShowing = false
+        lastMetadataKey = null
+        lastNotificationKey = null
+        try {
+            unregisterReceiver(noisyReceiver)
+        } catch (_: IllegalArgumentException) {
+        }
         PlayerWidget.update(this, null)
         PlayerBridge.removeListener(this)
         main.removeCallbacksAndMessages(null)
@@ -238,6 +300,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
     private fun hide() {
         isShowing = false
+        lastNotificationKey = null
         main.removeCallbacks(releaseLocks)
         wakeLock?.takeIf { it.isHeld }?.release()
         wifiLock?.takeIf { it.isHeld }?.release()
@@ -246,11 +309,18 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     }
 
     private fun render(info: PlaybackInfo) {
+        latestVideoId = info.videoId
         updateLocks(info.playing)
         updateAudioFocus(info)
         loadTrack(info.videoId)
         loadArtwork(info)
-        session.setMetadata(metadata(info))
+
+        val metaKey = MetadataKey(title(info), artist(info), info.durationMs, artworkKey, artwork != null)
+        if (metaKey != lastMetadataKey) {
+            lastMetadataKey = metaKey
+            session.setMetadata(metadata(info))
+        }
+
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(
@@ -270,6 +340,12 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
                 )
                 .build(),
         )
+    }
+
+    private fun notificationKey(info: PlaybackInfo): NotificationKey {
+        val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        return NotificationKey(title(info), artist(info), info.playing, artworkKey, artwork != null, night)
     }
 
     private fun metadata(info: PlaybackInfo): MediaMetadataCompat =
@@ -360,38 +436,60 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         hasFocus = false
     }
 
+    private fun submitWork(task: () -> Unit) {
+        if (loader.isShutdown) return
+        try {
+            loader.execute(task)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
     /** Fetches the real title and channel once per video: the page title is just "YouTube". */
     private fun loadTrack(videoId: String?) {
-        if (videoId == null || videoId in tracks || videoId == loadingTrack) return
+        if (videoId == null || tracks.get(videoId) != null || videoId == loadingTrack) return
         loadingTrack = videoId
-        loader.execute {
+        submitWork {
+            if (latestVideoId != videoId) {
+                main.post { if (loadingTrack == videoId) loadingTrack = null }
+                return@submitWork
+            }
             val track = fetchTrack(videoId)
             main.post {
                 if (loadingTrack == videoId) loadingTrack = null
-                if (tracks.size >= MAX_CACHED_TRACKS) tracks.clear()
-                tracks[videoId] = track
-                if (track.title != null) onPlaybackChanged(PlayerBridge.info)
+                if (track != null) {
+                    tracks.put(videoId, track)
+                    if (track.title != null && PlayerBridge.info.videoId == videoId) {
+                        onPlaybackChanged(PlayerBridge.info)
+                    }
+                }
             }
         }
     }
 
-    private fun fetchTrack(videoId: String): Track = try {
-        val watchUrl = URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
-        val connection = URL("https://www.youtube.com/oembed?format=json&url=$watchUrl").openConnection()
-            as HttpURLConnection
-        connection.connectTimeout = NETWORK_TIMEOUT_MS
-        connection.readTimeout = NETWORK_TIMEOUT_MS
-        val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
-        Track(
-            title = json.optString("title").ifBlank { null },
-            // Auto-generated music channels are called "Artist - Topic".
-            artist = json.optString("author_name").removeSuffix(" - Topic").ifBlank { null },
-        )
-    } catch (e: Exception) {
-        Track(null, null)
+    private fun fetchTrack(videoId: String): Track? {
+        var connection: HttpURLConnection? = null
+        return try {
+            val watchUrl = URLEncoder.encode("https://www.youtube.com/watch?v=$videoId", "UTF-8")
+            connection = (URL("https://www.youtube.com/oembed?format=json&url=$watchUrl").openConnection()
+                as HttpURLConnection).apply {
+                connectTimeout = NETWORK_TIMEOUT_MS
+                readTimeout = NETWORK_TIMEOUT_MS
+            }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
+            Track(
+                title = json.optString("title").ifBlank { null },
+                // Auto-generated music channels are called "Artist - Topic".
+                artist = json.optString("author_name").removeSuffix(" - Topic").ifBlank { null },
+            )
+        } catch (e: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
     }
 
-    /** Downloads the cover once per video and redraws the player when it arrives. */
+    /** Downloads the cover once per video (off-main-thread scaling & rounding) and caches recent ones. */
     private fun loadArtwork(info: PlaybackInfo) {
         val key = info.videoId ?: info.artworkUrl
         if (key == artworkKey) return
@@ -400,31 +498,55 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         artworkSmall = null
         artworkBig = null
         if (key == null) return
+
+        artworkCache.get(key)?.let { cached ->
+            artwork = cached.full
+            artworkSmall = cached.small
+            artworkBig = cached.big
+            return
+        }
+
+        // hqdefault is 480x360 (matches MAX_ARTWORK_WIDTH directly) and always exists, avoiding
+        // 404 round-trips and 3.7MB decodes of maxresdefault.jpg.
         val candidates = info.videoId?.let { id ->
             listOf(
-                "https://i.ytimg.com/vi/$id/maxresdefault.jpg",
                 "https://i.ytimg.com/vi/$id/hqdefault.jpg",
+                "https://i.ytimg.com/vi/$id/mqdefault.jpg",
             )
         } ?: listOfNotNull(info.artworkUrl)
-        loader.execute {
-            val bitmap = candidates.firstNotNullOfOrNull(::download) ?: return@execute
+
+        submitWork {
+            if (artworkKey != key) return@submitWork
+            val bitmap = candidates.firstNotNullOfOrNull(::download) ?: return@submitWork
+            if (artworkKey != key) return@submitWork
+            val small = rounded(bitmap, SMALL_ARTWORK_WIDTH, 0.08f)
+            val big = if (usePlayerLayout) rounded(bitmap, BIG_ARTWORK_WIDTH, 0.04f) else null
+            val bundle = ArtworkBundle(bitmap, small, big)
             main.post {
+                artworkCache.put(key, bundle)
                 if (key != artworkKey) return@post
-                artwork = bitmap
-                artworkSmall = rounded(bitmap, SMALL_ARTWORK_WIDTH, 0.08f)
-                if (usePlayerLayout) artworkBig = rounded(bitmap, BIG_ARTWORK_WIDTH, 0.04f)
+                artwork = bundle.full
+                artworkSmall = bundle.small
+                artworkBig = bundle.big
                 onPlaybackChanged(PlayerBridge.info)
             }
         }
     }
 
-    private fun download(url: String): Bitmap? = try {
-        val connection = URL(url).openConnection() as HttpURLConnection
-        connection.connectTimeout = NETWORK_TIMEOUT_MS
-        connection.readTimeout = NETWORK_TIMEOUT_MS
-        connection.inputStream.use { BitmapFactory.decodeStream(it) }?.let { prepareArtwork(it) }
-    } catch (e: Exception) {
-        null
+    private fun download(url: String): Bitmap? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = NETWORK_TIMEOUT_MS
+                readTimeout = NETWORK_TIMEOUT_MS
+            }
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            connection.inputStream.use { BitmapFactory.decodeStream(it) }?.let { prepareArtwork(it) }
+        } catch (e: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
     }
 
     /**
@@ -433,27 +555,32 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
      */
     private fun prepareArtwork(bitmap: Bitmap): Bitmap {
         var result = bitmap
-        if (result.width * 3 == result.height * 4) {
-            val height = result.width * 9 / 16
-            result = Bitmap.createBitmap(result, 0, (result.height - height) / 2, result.width, height)
+        if (result.width > 0 && result.width * 3 == result.height * 4) {
+            val height = (result.width * 9 / 16).coerceAtLeast(1)
+            val cropped = Bitmap.createBitmap(result, 0, (result.height - height) / 2, result.width, height)
+            if (cropped !== result) result.recycle()
+            result = cropped
         }
         if (result.width > MAX_ARTWORK_WIDTH) {
-            val height = result.height * MAX_ARTWORK_WIDTH / result.width
-            result = Bitmap.createScaledBitmap(result, MAX_ARTWORK_WIDTH, height, true)
+            val height = (result.height * MAX_ARTWORK_WIDTH / result.width).coerceAtLeast(1)
+            val scaled = Bitmap.createScaledBitmap(result, MAX_ARTWORK_WIDTH, height, true)
+            if (scaled !== result) result.recycle()
+            result = scaled
         }
         return result
     }
 
     /** Scaled copy of [source] with rounded corners; [radius] is a fraction of the width. */
     private fun rounded(source: Bitmap, width: Int, radius: Float): Bitmap {
-        val height = source.height * width / source.width
-        val scaled = Bitmap.createScaledBitmap(source, width, height, true)
-        val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val safeWidth = width.coerceAtLeast(1)
+        val height = if (source.width > 0) (source.height * safeWidth / source.width).coerceAtLeast(1) else safeWidth
+        val scaled = Bitmap.createScaledBitmap(source, safeWidth, height, true)
+        val result = Bitmap.createBitmap(safeWidth, height, Bitmap.Config.ARGB_8888)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
-        val r = width * radius
-        Canvas(result).drawRoundRect(RectF(0f, 0f, width.toFloat(), height.toFloat()), r, r, paint)
+        val r = safeWidth * radius
+        Canvas(result).drawRoundRect(RectF(0f, 0f, safeWidth.toFloat(), height.toFloat()), r, r, paint)
         if (scaled !== source) scaled.recycle()
         return result
     }
@@ -555,12 +682,12 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     }
 
     private fun title(info: PlaybackInfo): String =
-        info.videoId?.let { tracks[it]?.title }
+        info.videoId?.let { tracks.get(it)?.title }
             ?: info.title?.takeUnless { it == "YouTube" }
             ?: getString(R.string.notif_title_default)
 
     private fun artist(info: PlaybackInfo): String =
-        info.videoId?.let { tracks[it]?.artist } ?: info.artist ?: "YouTube"
+        info.videoId?.let { tracks.get(it)?.artist } ?: info.artist ?: "YouTube"
 
     private fun serviceIntent(action: String): PendingIntent =
         PendingIntent.getService(
@@ -597,6 +724,22 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     }
 
     private data class Track(val title: String?, val artist: String?)
+    private data class ArtworkBundle(val full: Bitmap, val small: Bitmap, val big: Bitmap?)
+    private data class MetadataKey(
+        val title: String,
+        val artist: String,
+        val durationMs: Long,
+        val artworkKey: String?,
+        val hasArt: Boolean,
+    )
+    private data class NotificationKey(
+        val title: String,
+        val artist: String,
+        val playing: Boolean,
+        val artworkKey: String?,
+        val hasArt: Boolean,
+        val night: Boolean,
+    )
 
     companion object {
         private const val OLD_CHANNEL_ID = "playback"
@@ -606,8 +749,9 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         private const val WAKE_LOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
         private const val LOCK_RELEASE_DELAY_MS = 60_000L
         private const val MAX_CACHED_TRACKS = 200
+        private const val MAX_CACHED_ARTWORK = 8
         private const val FOCUS_GUARD_MS = 2000L
-        private const val NETWORK_TIMEOUT_MS = 10_000
+        private const val NETWORK_TIMEOUT_MS = 6_000
         private const val MAX_ARTWORK_WIDTH = 480
         private const val SMALL_ARTWORK_WIDTH = 192
         private const val BIG_ARTWORK_WIDTH = 400
@@ -625,6 +769,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         private const val ACTION_DISMISS = "com.ytbg.app.DISMISS"
 
         /** True while the player notification is up (the service may also run just bound). */
+        @Volatile
         var isShowing = false
             private set
 

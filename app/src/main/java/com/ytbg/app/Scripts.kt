@@ -5,9 +5,11 @@ object Scripts {
     fun page(adBlock: Boolean, ambient: Boolean): String =
         PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
 
-    /** Tells the page whether anyone can see it: the ambient glow does no work while hidden. */
+    /** Tells the page whether anyone can see it: ambient glow and CSS animations pause while hidden. */
     fun visible(visible: Boolean): String =
-        "window.__ytbgVisible=$visible;if(window.__ytbgSetVisible)window.__ytbgSetVisible($visible);"
+        "window.__ytbgVisible=$visible;" +
+            "if(document.documentElement)document.documentElement.classList.toggle('ytbg-bg',${!visible});" +
+            "if(window.__ytbgSetVisible)window.__ytbgSetVisible($visible);"
 
     /** Ambient glow intensity, 0..1. */
     fun ambientStrength(strength: Float): String = "window.__ytbgAmbientStrength=$strength;"
@@ -42,11 +44,46 @@ object Scripts {
   });
   ['blur', 'pagehide'].forEach(function (n) { window.addEventListener(n, stop, true); });
 
+  // Pause decorative CSS animations & transitions while screen is off / app is backgrounded.
+  function addBgStyle() {
+    if (document.getElementById('ytbg-bg-style')) return;
+    var s = document.createElement('style');
+    s.id = 'ytbg-bg-style';
+    s.textContent = '.ytbg-bg *,.ytbg-bg *::before,.ytbg-bg *::after{animation:none!important;transition:none!important}';
+    (document.head || document.documentElement).appendChild(s);
+    if (window.__ytbgVisible === false && document.documentElement) {
+      document.documentElement.classList.add('ytbg-bg');
+    }
+  }
+  if (document.documentElement) addBgStyle(); else document.addEventListener('DOMContentLoaded', addBgStyle);
+
+  // Cached video id parser supporting /watch?v= and /shorts/<id>.
+  var lastHref = '', lastId = '';
+  function videoId() {
+    var href = location.href;
+    if (href === lastHref) return lastId;
+    lastHref = href;
+    var id = new URLSearchParams(location.search).get('v');
+    if (!id) {
+      var m = location.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{11})/);
+      if (m) id = m[1];
+    }
+    lastId = id || '';
+    return lastId;
+  }
+
+  var cachedVideo = null;
+  function getVideo() {
+    if (cachedVideo && cachedVideo.isConnected) return cachedVideo;
+    cachedVideo = document.querySelector('video');
+    return cachedVideo;
+  }
+
   // Prefer the page's own Media Session data: it has the channel name and artwork.
   function state() {
-    var v = document.querySelector('video');
+    var v = getVideo();
     var md = navigator.mediaSession && navigator.mediaSession.metadata;
-    var id = new URLSearchParams(location.search).get('v');
+    var id = videoId();
     var title = (md && md.title) || (document.title || '').replace(/\s*-\s*YouTube( Music)?$/, '');
     var artist = (md && md.artist) || '';
     var art = '';
@@ -59,19 +96,30 @@ object Scripts {
       art,
       v ? Math.floor(v.currentTime * 1000) : 0,
       v && isFinite(v.duration) ? Math.floor(v.duration * 1000) : 0,
-      id || ''
+      id
     ];
   }
   window.__ytbgState = state;
-  function report() {
+
+  var lastReportKey = '', lastReportAt = 0;
+  function report(force) {
     try {
-      if (window.YTBG && document.querySelector('video')) window.YTBG.onState(JSON.stringify(state()));
+      var v = getVideo();
+      if (!window.YTBG || !v) return;
+      var s = state();
+      var now = Date.now();
+      var key = s[0] + '|' + s[1] + '|' + s[2] + '|' + s[5] + '|' + s[6];
+      if (!force && key === lastReportKey && !s[0] && now - lastReportAt < 10000) return;
+      lastReportKey = key;
+      lastReportAt = now;
+      window.YTBG.onState(JSON.stringify(s));
     } catch (e) {}
   }
+  function reportEvent() { report(true); }
   ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'durationchange', 'seeked', 'ratechange']
-    .forEach(function (n) { document.addEventListener(n, report, true); });
-  // Catches anything the events miss; events cover the rest, so this can be slow.
-  setInterval(report, 5000);
+    .forEach(function (n) { document.addEventListener(n, reportEvent, true); });
+  // Periodic heartbeat; player events handle immediate state changes.
+  setInterval(function () { report(false); }, 8000);
 
   // m.youtube.com often starts autoplay muted with a "Tap to unmute" overlay even when
   // WebView allows unmuted autoplay. Dismiss the overlay and unmute unless an ad is playing
@@ -84,12 +132,12 @@ object Scripts {
     if (!e.isTrusted) return;
     var t = e.target && e.target.closest && e.target.closest('.ytp-mute-button');
     if (!t) return;
-    var v = document.querySelector('video');
+    var v = getVideo();
     if (v) userMuted = !v.muted;
   }, true);
 
   function isVisible(el) {
-    if (!el) return false;
+    if (!el || !el.isConnected) return false;
     var s = getComputedStyle(el);
     return s.display !== 'none' && s.visibility !== 'hidden' && s.opacity !== '0';
   }
@@ -101,28 +149,32 @@ object Scripts {
     var buttons = player.querySelectorAll('button');
     for (var i = 0; i < buttons.length; i++) {
       var b = buttons[i];
-      if (!isVisible(b)) continue;
-      var label = (b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '');
-      if (UNMUTE_TEXT.test(label.trim())) return b;
+      var label = ((b.textContent || '') + ' ' + (b.getAttribute('aria-label') || '')).trim();
+      if (label && UNMUTE_TEXT.test(label) && isVisible(b)) return b;
     }
     return null;
   }
 
   function unmute() {
-    var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
-    if (player && player.classList.contains('ad-showing')) return;
-    var id = new URLSearchParams(location.search).get('v') || '';
+    var v = getVideo();
+    if (!v) return;
+    var id = videoId();
     if (id !== lastUnmuteVid) {
       lastUnmuteVid = id;
       userMuted = false;
     }
-    var v = document.querySelector('video');
-    var btn = findUnmuteButton(player);
+    // Fast path: already audible and no explicit unmute overlay present -> avoid forced layout.
+    var quickBtn = document.querySelector(UNMUTE_SEL);
+    if (!v.muted && v.volume > 0 && !quickBtn) return;
+
+    var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+    if (player && player.classList.contains('ad-showing')) return;
+    var btn = (quickBtn && isVisible(quickBtn)) ? quickBtn : findUnmuteButton(player);
     if (btn) {
       userMuted = false;
       try { btn.click(); } catch (e) {}
     }
-    if (userMuted || !v) return;
+    if (userMuted) return;
     if (!v.muted && v.volume > 0 && !(btn && isVisible(btn))) return;
     try {
       if (player && player.isMuted && player.isMuted() && player.unMute) player.unMute();
@@ -136,21 +188,24 @@ object Scripts {
     }
   }
 
+  var unmuteT1 = null, unmuteT2 = null;
   function scheduleUnmute() {
     unmute();
-    setTimeout(unmute, 250);
-    setTimeout(unmute, 800);
+    if (unmuteT1) clearTimeout(unmuteT1);
+    if (unmuteT2) clearTimeout(unmuteT2);
+    unmuteT1 = setTimeout(unmute, 250);
+    unmuteT2 = setTimeout(unmute, 800);
   }
   ['play', 'playing', 'loadedmetadata', 'canplay']
     .forEach(function (n) { document.addEventListener(n, scheduleUnmute, true); });
   document.addEventListener('volumechange', unmute, true);
 
-  // "Video paused. Continue watching?": YouTube asks after a long time without touches.
-  // Keep its idle clock fresh, and confirm the dialog if it still shows up.
+  // "Video paused. Continue watching?": keep YouTube's idle clock fresh and confirm dialog if paused.
   var CONFIRM = /^\s*(да|продолжить|продолжить просмотр|yes|continue|continue watching)\s*[.!]?\s*$/i;
+  setInterval(function () { window._lact = Date.now(); }, 25000);
   setInterval(function () {
-    window._lact = Date.now();
-    unmute();
+    var v = getVideo();
+    if (!v || !v.paused || v.ended) return;
     var dialogs = document.querySelectorAll(
       'yt-confirm-dialog-renderer,ytm-confirm-dialog-renderer,tp-yt-paper-dialog,ytm-dialog,[role="dialog"]');
     for (var i = 0; i < dialogs.length; i++) {
@@ -158,20 +213,21 @@ object Scripts {
       for (var j = 0; j < buttons.length; j++) {
         if (CONFIRM.test(buttons[j].textContent || buttons[j].getAttribute('aria-label') || '')) {
           buttons[j].click();
-          var v = document.querySelector('video');
-          if (v && v.paused && !v.ended) v.play();
+          if (v.paused && !v.ended) v.play();
           return;
         }
       }
     }
-  }, 3000);
+  }, 10000);
 
   // SponsorBlock: Android fills __ytbgSegments with [start, end] pairs for the video.
   window.__ytbgSegments = { id: '', list: [] };
   document.addEventListener('timeupdate', function (e) {
-    var v = e.target, s = window.__ytbgSegments;
-    if (!s.list.length || !(v instanceof HTMLVideoElement)) return;
-    if (new URLSearchParams(location.search).get('v') !== s.id) return;
+    var s = window.__ytbgSegments;
+    if (!s.list.length) return;
+    var v = e.target;
+    if (!(v instanceof HTMLVideoElement)) return;
+    if (videoId() !== s.id) return;
     var t = v.currentTime;
     for (var i = 0; i < s.list.length; i++) {
       if (t >= s.list[i][0] && t < s.list[i][1] - 0.5) { v.currentTime = s.list[i][1]; return; }
@@ -189,10 +245,12 @@ object Scripts {
   if (window.__ytbgAds) return;
   window.__ytbgAds = true;
 
-  var AD_KEYS = ['adPlacements', 'adSlots', 'playerAds', 'adBreakHeartbeatParams'];
   function prune(o) {
-    if (!o || typeof o !== 'object') return o;
-    AD_KEYS.forEach(function (k) { if (k in o) delete o[k]; });
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return o;
+    if (o.adPlacements !== undefined) delete o.adPlacements;
+    if (o.adSlots !== undefined) delete o.adSlots;
+    if (o.playerAds !== undefined) delete o.playerAds;
+    if (o.adBreakHeartbeatParams !== undefined) delete o.adBreakHeartbeatParams;
     if (o.playerResponse) prune(o.playerResponse);
     return o;
   }
@@ -220,23 +278,42 @@ object Scripts {
   }
   if (document.documentElement) addCss(); else document.addEventListener('DOMContentLoaded', addCss);
 
-  var saved = null;
-  setInterval(function () {
-    var player = document.querySelector('.html5-video-player');
-    var v = document.querySelector('video');
-    if (!player || !v) return;
-    var skip = document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');
-    if (skip) skip.click();
-    if (player.classList.contains('ad-showing')) {
-      if (!saved) saved = { muted: v.muted, rate: v.playbackRate };
-      v.muted = true;
-      if (v.playbackRate !== 16) v.playbackRate = 16;
-    } else if (saved) {
-      v.muted = saved.muted;
-      v.playbackRate = saved.rate;
-      saved = null;
-    }
-  }, 1000);
+  var saved = null, cachedPlayer = null, cachedVideo = null;
+  function checkAd() {
+    var nextDelay = 1500;
+    try {
+      if (!cachedPlayer || !cachedPlayer.isConnected) {
+        cachedPlayer = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
+      }
+      if (!cachedVideo || !cachedVideo.isConnected) {
+        cachedVideo = document.querySelector('video');
+      }
+      var player = cachedPlayer, v = cachedVideo;
+      if (player && v) {
+        if (player.classList.contains('ad-showing')) {
+          nextDelay = 250;
+          var skip = document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button');
+          if (skip) skip.click();
+          if (!saved) saved = { muted: v.muted, rate: v.playbackRate };
+          v.muted = true;
+          if (isFinite(v.duration) && v.duration > 0.2 && v.currentTime < v.duration - 0.2) {
+            v.currentTime = v.duration - 0.05;
+          }
+          if (v.playbackRate !== 16) v.playbackRate = 16;
+        } else if (saved) {
+          v.muted = saved.muted;
+          v.playbackRate = saved.rate;
+          saved = null;
+        } else if (v.paused) {
+          nextDelay = 3000;
+        }
+      } else {
+        nextDelay = 2500;
+      }
+    } catch (e) {}
+    setTimeout(checkAd, nextDelay);
+  }
+  setTimeout(checkAd, 1000);
 })();
 """
 
@@ -256,11 +333,14 @@ object Scripts {
   var W = 16, H = 9, BELOW = 200;
   var box = null, ctx = null, shown = false, lastTime = -1, lastMask = '';
   var dark = false, darkCheckedAt = 0, sent = null;
+  var boundsDirty = true, boundsCheckedAt = 0, lastRectValid = false;
+  var rafPending = false;
 
   function create() {
     box = document.createElement('div');
     box.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:0;pointer-events:none;' +
-      'z-index:2147483000;mix-blend-mode:screen;opacity:0;transition:opacity .6s;overflow:hidden';
+      'z-index:2147483000;mix-blend-mode:screen;opacity:0;transition:opacity .6s;overflow:hidden;' +
+      'contain:strict;will-change:opacity';
     var canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
@@ -269,6 +349,22 @@ object Scripts {
     document.documentElement.appendChild(box);
     ctx = canvas.getContext('2d', { willReadFrequently: true });
   }
+
+  function markBoundsDirty() {
+    boundsDirty = true;
+    if (!shown || !window.__ytbgVisible || rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(function () {
+      rafPending = false;
+      updateBounds(document.querySelector('.html5-video-player video') || document.querySelector('video'));
+    });
+  }
+  window.addEventListener('scroll', markBoundsDirty, { passive: true, capture: true });
+  window.addEventListener('resize', markBoundsDirty, { passive: true });
+  try {
+    var mq = matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', function () { darkCheckedAt = 0; });
+  } catch (e) {}
 
   function pageIsDark() {
     var els = [document.querySelector('ytm-app'), document.body, document.documentElement];
@@ -304,22 +400,22 @@ object Scripts {
   function hide() {
     if (shown) { box.style.opacity = '0'; shown = false; }
     lastTime = -1;
+    lastRectValid = false;
+    boundsDirty = true;
     send(null);
   }
 
-  var timer = null;
-  function tick() {
-    if (!window.__ytbgVisible) return;
-    if (location.pathname.indexOf('/watch') !== 0 || document.fullscreenElement) return hide();
-    var v = document.querySelector('.html5-video-player video') || document.querySelector('video');
-    if (!v || v.readyState < 2 || !v.videoWidth) return hide();
-    var now = Date.now();
-    if (now - darkCheckedAt > 2000) { dark = pageIsDark(); darkCheckedAt = now; }
-    if (!dark) return hide();
+  function updateBounds(v) {
+    if (!v || !box) return false;
     var r = (v.closest('.html5-video-player') || v).getBoundingClientRect();
-    if (r.bottom <= 0 || r.height < 50) return hide();
-    if (!box) create();
-
+    boundsDirty = false;
+    boundsCheckedAt = Date.now();
+    if (r.bottom <= 0 || r.height < 50) {
+      lastRectValid = false;
+      hide();
+      return false;
+    }
+    lastRectValid = true;
     // Glow everywhere above the player, then fading out below it; never over the video.
     var top = Math.max(0, Math.round(r.top)), bottom = Math.round(r.bottom);
     var mask = 'linear-gradient(to bottom,#000 0,#000 ' + top + 'px,transparent ' + top + 'px,transparent ' +
@@ -330,11 +426,27 @@ object Scripts {
       box.style.webkitMaskImage = mask;
       box.style.maskImage = mask;
     }
+    return true;
+  }
+
+  var timer = null;
+  function tick() {
+    if (!window.__ytbgVisible) return;
+    if (location.pathname.indexOf('/watch') !== 0 || document.fullscreenElement) return hide();
+    var v = document.querySelector('.html5-video-player video') || document.querySelector('video');
+    if (!v || v.readyState < 2 || !v.videoWidth) return hide();
+    var now = Date.now();
+    if (now - darkCheckedAt > 5000) { dark = pageIsDark(); darkCheckedAt = now; }
+    if (!dark) return hide();
+    if (!box) create();
+    if (boundsDirty || !lastRectValid || now - boundsCheckedAt > 2000) {
+      if (!updateBounds(v)) return;
+    }
 
     if (v.currentTime !== lastTime) {
       lastTime = v.currentTime;
       // Blend into the previous frames so the light drifts instead of flickering.
-      ctx.globalAlpha = shown ? 0.3 : 1;
+      ctx.globalAlpha = shown ? 0.35 : 1;
       try { ctx.drawImage(v, 0, 0, W, H); } catch (e) { return; }
       try {
         // The top third of the frame, averaged in three columns: what the glow shows up there.
@@ -345,7 +457,7 @@ object Scripts {
             sum[col * 3] += d[p]; sum[col * 3 + 1] += d[p + 1]; sum[col * 3 + 2] += d[p + 2]; n[col]++;
           }
         }
-        send(sum.map(function (v, i) { return Math.round(v / n[Math.floor(i / 3)]); }));
+        send(sum.map(function (val, i) { return Math.round(val / n[Math.floor(i / 3)]); }));
       } catch (e) {}
     }
     var opacity = String(strength());
@@ -354,13 +466,14 @@ object Scripts {
 
   window.__ytbgSetVisible = function (visible) {
     if (visible) {
-      if (!timer) timer = setInterval(tick, 150);
+      boundsDirty = true;
+      if (!timer) timer = setInterval(tick, 320);
     } else {
       if (timer) { clearInterval(timer); timer = null; }
       hide();
     }
   };
-  if (window.__ytbgVisible) timer = setInterval(tick, 150);
+  if (window.__ytbgVisible) timer = setInterval(tick, 320);
 })();
 """
 
@@ -389,11 +502,13 @@ object Scripts {
 })();
 """
 
-    /** Restart the track if it has been playing for a while, otherwise go back. */
+    /** Restart the track if it has been playing for a while, otherwise go to previous / back. */
     const val PREVIOUS = """
 (function () {
   var v = document.querySelector('video');
   if (v && v.currentTime > 5) { v.currentTime = 0; return; }
+  var button = document.querySelector('.ytp-prev-button:not([aria-disabled="true"])');
+  if (button) { button.click(); return; }
   history.back();
 })();
 """

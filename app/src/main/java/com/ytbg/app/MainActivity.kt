@@ -26,9 +26,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
-import android.webkit.RenderProcessGoneDetail
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -52,11 +52,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
-import org.json.JSONArray
-import org.json.JSONException
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONArray
+import org.json.JSONException
 
 class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.Listener {
 
@@ -88,6 +88,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private val glowFade = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, IntArray(2))
     private var glowColors = IntArray(3)
     private var glowSource: IntArray? = null
+    private var lastHeaderBase = 0
     private var glowAnimator: ValueAnimator? = null
     private var colorAnimator: ValueAnimator? = null
     private var ringAnimator: ObjectAnimator? = null
@@ -110,7 +111,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var freshLoadPending = false
     private var lastFreshLoadAt = 0L
 
+    /** Guard against infinite reload loops if the WebView renderer crashes repeatedly. */
+    private var consecutiveRendererCrashes = 0
+    private var lastRendererCrashAt = 0L
+
     private var lastVideoId: String? = null
+    private var lastWatchUrl: String? = null
     private var lastSavedAt = 0L
     private var sponsorSettings: Pair<Boolean, Set<String>>? = null
 
@@ -120,25 +126,26 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private val handler = Handler(Looper.getMainLooper())
     private val pollState = object : Runnable {
         override fun run() {
-            if (!suspended) {
-                // The page reports by itself; ask only if those reports stopped arriving.
-                if (SystemClock.elapsedRealtime() - lastBridgeReportAt > BRIDGE_STALE_MS) {
-                    webView.evaluateJavascript(Scripts.STATE) { result ->
-                        parsePlaybackState(result)?.let(PlayerBridge::reportPlayback)
-                    }
+            if (isDestroyed || isFinishing || suspended) return
+            // The page reports by itself; ask only if those reports stopped arriving.
+            if (SystemClock.elapsedRealtime() - lastBridgeReportAt > BRIDGE_STALE_MS) {
+                webView.evaluateJavascript(Scripts.STATE) { result ->
+                    if (!isDestroyed) parsePlaybackState(result)?.let(PlayerBridge::reportPlayback)
                 }
-                if (PlayerBridge.info.playing) savePlayback(PlayerBridge.info)
             }
-            handler.postDelayed(this, STATE_POLL_MS)
+            if (PlayerBridge.info.playing) savePlayback(PlayerBridge.info)
+            val delay = if (started) STATE_POLL_FOREGROUND_MS else STATE_POLL_BACKGROUND_MS
+            handler.postDelayed(this, delay)
         }
     }
 
     /** Paused in the background for a while: stop the heavy YouTube page from running. */
     private val suspendIdle = Runnable {
-        if (!started && !PlayerBridge.info.playing && !suspended && !signingIn) {
+        if (!isDestroyed && !started && !PlayerBridge.info.playing && !suspended && !signingIn) {
             webView.onPause()
             webView.pauseTimers()
             suspended = true
+            handler.removeCallbacks(pollState)
         }
     }
 
@@ -209,7 +216,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
         }
 
-        handler.post(pollState)
+        schedulePoll()
 
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(urlFromIntent(intent) ?: resumeUrl() ?: HOME_URL)
@@ -247,7 +254,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                url?.let { trackSignIn(Uri.parse(it)) }
+                url?.let {
+                    if (isWatchUrl(it)) lastWatchUrl = it
+                    trackSignIn(Uri.parse(it))
+                }
                 if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
                 // A fresh page has lost the skip segments: load them again for the next video.
                 lastVideoId = null
@@ -260,12 +270,37 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     this@MainActivity,
                     getString(if (detail.didCrash()) R.string.diag_renderer_crashed else R.string.diag_renderer_killed),
                 )
-                if (view === webView) handler.post { recreateWebView() }
+                if (view === webView) {
+                    val now = SystemClock.elapsedRealtime()
+                    consecutiveRendererCrashes = if (now - lastRendererCrashAt < RENDERER_CRASH_WINDOW_MS) {
+                        consecutiveRendererCrashes + 1
+                    } else {
+                        1
+                    }
+                    lastRendererCrashAt = now
+                    val delay = when (consecutiveRendererCrashes) {
+                        1 -> 0L
+                        2 -> 1500L
+                        else -> 4000L
+                    }
+                    val fallbackHome = consecutiveRendererCrashes >= 3
+                    handler.postDelayed(
+                        {
+                            if (!isDestroyed && !isFinishing && view === webView) {
+                                recreateWebView(fallbackHome = fallbackHome)
+                            }
+                        },
+                        delay,
+                    )
+                }
                 return true
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-                url?.let { trackSignIn(Uri.parse(it)) }
+                url?.let {
+                    if (isWatchUrl(it)) lastWatchUrl = it
+                    trackSignIn(Uri.parse(it))
+                }
                 if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
                 view.evaluateJavascript(Scripts.visible(started) + Scripts.ambientStrength(ambientStrength), null)
             }
@@ -315,24 +350,49 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     }
 
     /** Replaces a WebView whose renderer died, continuing where the music was. */
-    private fun recreateWebView() {
+    private fun recreateWebView(fallbackHome: Boolean = false) {
+        if (isDestroyed || isFinishing) return
+        if (customView != null) chromeClient.onHideCustomView()
         val old = webView
-        val parent = old.parent as ViewGroup
+        val parent = old.parent as? ViewGroup ?: return
         val index = parent.indexOfChild(old)
         val params = old.layoutParams
         val wasPlaying = PlayerBridge.info.playing
-        parent.removeView(old)
-        old.destroy()
+        val recoverUrl = if (!fallbackHome && wasPlaying) {
+            lastWatchUrl?.let { withPosition(it, PlayerBridge.info.expectedPosition()) } ?: resumeUrl()
+        } else {
+            null
+        }
+        destroyWebView(old, parent)
         pageScript = null
         injectOnPageLoad = true
         suspended = false
+        lowQualityActive = false
         webView = BackgroundWebView(this).apply { id = R.id.webView }
         parent.addView(webView, index, params)
         webView.keepPlayingInBackground = enabled
         setupWebView()
+        if (fallbackHome) webView.clearCache(true)
         if (!started && enabled) webView.settings.loadsImagesAutomatically = false
+        schedulePoll()
         // Only reopen the track if it was playing: opening a video starts it.
-        webView.loadUrl((if (wasPlaying) resumeUrl() else null) ?: HOME_URL)
+        webView.loadUrl(recoverUrl ?: HOME_URL)
+    }
+
+    private fun destroyWebView(target: WebView, parent: ViewGroup? = target.parent as? ViewGroup) {
+        target.stopLoading()
+        target.removeJavascriptInterface("YTBG")
+        target.webViewClient = WebViewClient()
+        target.webChromeClient = null
+        parent?.removeView(target)
+        target.destroy()
+    }
+
+    private fun schedulePoll() {
+        handler.removeCallbacks(pollState)
+        if (!suspended && !isDestroyed && !isFinishing) {
+            handler.post(pollState)
+        }
     }
 
     /** The last watch page with the position, or null when the setting is off. */
@@ -354,13 +414,16 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         return builder.build().toString()
     }
 
+    private fun isWatchUrl(url: String?): Boolean =
+        url != null && ("/watch" in url || "/shorts/" in url)
+
     /**
      * Opens the current video in a new page at the same second. The old page is thrown
      * away with everything it piled up over hours of autoplay; the music pauses only for
      * the moment the new page loads. Returns false when not on a video.
      */
     private fun loadFresh(): Boolean {
-        val url = webView.url?.takeIf { "/watch" in it } ?: return false
+        val url = webView.url?.takeIf(::isWatchUrl) ?: lastWatchUrl ?: return false
         freshLoadPending = false
         lastFreshLoadAt = SystemClock.elapsedRealtime()
         webView.clearCache(false)
@@ -369,8 +432,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     }
 
     private fun savePlayback(info: PlaybackInfo, force: Boolean = false) {
-        if (info.videoId == null || !Prefs.isResumeEnabled(this)) return
-        val url = webView.url?.takeIf { "/watch" in it } ?: return
+        val url = webView.url?.takeIf(::isWatchUrl) ?: lastWatchUrl
+        if (url != null) lastWatchUrl = url
+        if (info.videoId == null || !Prefs.isResumeEnabled(this) || url == null) return
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastSavedAt < SAVE_INTERVAL_MS) return
         lastSavedAt = now
@@ -381,7 +445,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         val (on, categories) = sponsorSettings ?: return
         if (!on || !SponsorBlock.VIDEO_ID.matches(videoId)) return
         SponsorBlock.segments(videoId, categories) { segments ->
-            if (!isDestroyed && segments.isNotEmpty() && PlayerBridge.info.videoId == videoId) {
+            if (!isDestroyed && !isFinishing && segments.isNotEmpty() && PlayerBridge.info.videoId == videoId) {
                 webView.evaluateJavascript(Scripts.segments(videoId, segments), null)
             }
         }
@@ -415,6 +479,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     private fun onVideoChanged(videoId: String) {
         lastVideoId = videoId
+        webView.url?.takeIf(::isWatchUrl)?.let { lastWatchUrl = it }
         // Between tracks a reload is barely noticeable. Without a memory warning it is done only unseen.
         videosSinceLoad++
         if (freshLoadPending || (!started && videosSinceLoad > FRESH_PAGE_VIDEOS)) {
@@ -434,6 +499,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         webView.resumeTimers()
         webView.onResume()
         suspended = false
+        schedulePoll()
     }
 
     private fun trackSignIn(uri: Uri) {
@@ -443,6 +509,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         } else if (signingIn && (host == "youtube.com" || host.endsWith(".youtube.com"))) {
             // Back on YouTube: signed in (accounts.youtube.com sets the session), or cancelled.
             signingIn = false
+            CookieManager.getInstance().flush()
             if (!started) showSignedInNotice() else scheduleIdleSuspend()
         }
     }
@@ -509,7 +576,17 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        urlFromIntent(intent)?.let { webView.loadUrl(it) }
+        setIntent(intent)
+        urlFromIntent(intent)?.let {
+            wake()
+            webView.loadUrl(it)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lastHeaderBase = 0
+        setHeaderGlow(glowSource)
     }
 
     private fun urlFromIntent(intent: Intent?): String? = when (intent?.action) {
@@ -545,7 +622,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
         val target = ContextCompat.getColor(this, if (on) R.color.power_on else R.color.power_off)
         colorAnimator?.cancel()
-        if (animate) {
+        if (animate && started) {
             val from = powerButton.backgroundTintList?.defaultColor ?: target
             colorAnimator = ValueAnimator.ofObject(ArgbEvaluator(), from, target).apply {
                 duration = 250
@@ -559,6 +636,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
 
         ringAnimator?.cancel()
+        ringAnimator = null
         powerRing.alpha = 0f
         if (on) {
             ringAnimator = ObjectAnimator.ofPropertyValuesHolder(
@@ -569,7 +647,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             ).apply {
                 duration = 1400
                 repeatCount = ValueAnimator.INFINITE
-                start()
+                if (started) start()
             }
         }
     }
@@ -587,6 +665,16 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             webView.evaluateJavascript(Scripts.RESTORE_QUALITY, null)
             lowQualityActive = false
         }
+        if (enabled) {
+            ringAnimator?.let { anim ->
+                when {
+                    anim.isPaused -> anim.resume()
+                    !anim.isRunning -> anim.start()
+                }
+            }
+        }
+        setHeaderGlow(glowSource)
+        schedulePoll()
     }
 
     override fun onResume() {
@@ -600,7 +688,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         // Start the foreground service while still in the foreground if a video is playing or loading,
         // so turning the screen off immediately never leaves playback unprotected on Android 12+.
         if (enabled && !PlaybackService.isShowing &&
-            (PlayerBridge.info.playing || webView.url?.contains("/watch") == true)
+            (PlayerBridge.info.playing || isWatchUrl(webView.url))
         ) {
             PlaybackService.start(this)
         }
@@ -609,8 +697,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun onStop() {
         started = false
+        ringAnimator?.pause()
+        glowAnimator?.cancel()
         webView.evaluateJavascript(Scripts.visible(false), null)
         savePlayback(PlayerBridge.info, force = true)
+        CookieManager.getInstance().flush()
         if (!enabled) {
             pauseInBackground()
         } else {
@@ -640,8 +731,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         if (level < TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) return
         savePlayback(PlayerBridge.info, force = true)
         webView.clearCache(false)
-        // Waiting for the next track risks being killed first when memory is critical.
-        val now = level >= TRIM_MEMORY_RUNNING_CRITICAL && PlayerBridge.info.playing &&
+        // Only reload mid-track on truly critical pressure (RUNNING_CRITICAL=15 or COMPLETE=80),
+        // never on routine background LRU notifications like TRIM_MEMORY_BACKGROUND (40).
+        val critical = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
+        val now = critical && PlayerBridge.info.playing &&
             SystemClock.elapsedRealtime() - lastFreshLoadAt > FRESH_LOAD_INTERVAL_MS && loadFresh()
         if (!now) {
             freshLoadPending = true
@@ -659,35 +752,41 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun onDestroy() {
         Diagnostics.note(this, getString(if (isFinishing) R.string.diag_closed_user else R.string.diag_closed_system))
-        handler.removeCallbacks(pollState)
-        handler.removeCallbacks(suspendIdle)
+        handler.removeCallbacksAndMessages(null)
         PlayerBridge.removeListener(this)
         if (PlayerBridge.controller === this) PlayerBridge.controller = null
         PlaybackService.stop(this)
+        if (customView != null) chromeClient.onHideCustomView()
         ringAnimator?.cancel()
         colorAnimator?.cancel()
-        webView.destroy()
+        glowAnimator?.cancel()
+        CookieManager.getInstance().flush()
+        destroyWebView(webView)
         super.onDestroy()
     }
 
     // PlayerBridge.Controller
 
     override fun play() {
+        if (isDestroyed || isFinishing) return
         wake()
         webView.evaluateJavascript(Scripts.PLAY, null)
     }
 
     override fun pause() {
+        if (isDestroyed || isFinishing) return
         wake()
         webView.evaluateJavascript(Scripts.PAUSE, null)
     }
 
     override fun next() {
+        if (isDestroyed || isFinishing) return
         wake()
         webView.evaluateJavascript(Scripts.NEXT, null)
     }
 
     override fun previous() {
+        if (isDestroyed || isFinishing) return
         wake()
         webView.evaluateJavascript(Scripts.PREVIOUS, null)
     }
@@ -695,6 +794,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     // PlayerBridge.Listener
 
     override fun seekTo(positionMs: Long) {
+        if (isDestroyed || isFinishing) return
         wake()
         webView.evaluateJavascript(Scripts.seekTo(positionMs), null)
     }
@@ -721,15 +821,20 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     /** Tints the header with [colors] (left, middle, right of the video's top), or back to plain for null. */
     private fun setHeaderGlow(colors: IntArray?) {
         glowSource = colors
+        if (!started) return
         val base = ContextCompat.getColor(this, R.color.header_bg)
-        val clear = base and 0x00FFFFFF
-        // Plain at the very top, full glow over the lower half.
-        glowFade.colors = intArrayOf(base, clear, clear)
+        if (base != lastHeaderBase) {
+            lastHeaderBase = base
+            val clear = base and 0x00FFFFFF
+            // Plain at the very top, full glow over the lower half.
+            glowFade.colors = intArrayOf(base, clear, clear)
+        }
         val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
         val target = IntArray(3) { i ->
             if (colors == null || !night || !ambient) base else ColorUtils.blendARGB(base, colors[i], ambientStrength)
         }
+        if (target.contentEquals(glowColors)) return
         val from = glowColors.copyOf()
         glowAnimator?.cancel()
         glowAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -757,7 +862,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             } catch (e: IllegalArgumentException) {
                 null
             }
-            handler.post { if (!isDestroyed) setHeaderGlow(parsed) }
+            handler.post { if (!isDestroyed && !isFinishing) setHeaderGlow(parsed) }
         }
     }
 
@@ -767,9 +872,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
         /** The player notification uses 1. */
         private const val SIGN_IN_NOTIFICATION_ID = 2
-        private const val STATE_POLL_MS = 5000L
-        private const val BRIDGE_STALE_MS = 6000L
-        private const val SAVE_INTERVAL_MS = 5000L
+        private const val STATE_POLL_FOREGROUND_MS = 5_000L
+        private const val STATE_POLL_BACKGROUND_MS = 15_000L
+        private const val BRIDGE_STALE_MS = 18_000L
+        private const val SAVE_INTERVAL_MS = 15_000L
         private const val IDLE_SUSPEND_MS = 60_000L
 
         /** In the background the page is replaced by a fresh one after this many videos. */
@@ -777,6 +883,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
         /** Repeated "memory critical" signals reload the page at most this often. */
         private const val FRESH_LOAD_INTERVAL_MS = 2 * 60_000L
+
+        /** Consecutive renderer crashes within this window trigger backoff and cache clear. */
+        private const val RENDERER_CRASH_WINDOW_MS = 60_000L
 
         /** Parses the array built by the page script's state(); null when there is no player. */
         private fun parsePlaybackState(json: String?): PlaybackInfo? {

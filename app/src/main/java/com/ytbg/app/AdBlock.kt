@@ -7,30 +7,50 @@ import java.io.ByteArrayInputStream
 /** Network-level blocking of ad and ad-tracking requests made by the YouTube page. */
 object AdBlock {
 
-    private val AD_HOSTS = listOf(
+    private val EMPTY_BYTES = ByteArray(0)
+
+    private val AD_HOSTS = arrayOf(
         "doubleclick.net",
         "googlesyndication.com",
         "googleadservices.com",
         "googletagservices.com",
         "adservice.google.com",
         "imasdk.googleapis.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "2mdn.net",
+        "fundingchoicesmessages.google.com",
     )
 
-    private val YOUTUBE_AD_PATHS = listOf(
+    private val YOUTUBE_AD_PATHS = arrayOf(
         "/pagead/",
         "/api/stats/ads",
+        "/api/stats/atr",
         "/ptracking",
         "/get_midroll_info",
     )
 
     fun isAd(uri: Uri): Boolean {
         val host = uri.host ?: return false
-        if (AD_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+        for (domain in AD_HOSTS) {
+            if (matchesDomain(host, domain)) return true
+        }
         val path = uri.path ?: return false
-        val youtube = host == "youtube.com" || host.endsWith(".youtube.com")
-        return youtube && YOUTUBE_AD_PATHS.any { path.startsWith(it) }
+        if (!matchesDomain(host, "youtube.com")) return false
+        for (prefix in YOUTUBE_AD_PATHS) {
+            if (path.startsWith(prefix)) return true
+        }
+        return false
+    }
+
+    /** Zero-allocation domain suffix check: matches exact host or any subdomain. */
+    private fun matchesDomain(host: String, domain: String): Boolean {
+        val diff = host.length - domain.length
+        if (diff < 0) return false
+        if (diff > 0 && host[diff - 1] != '.') return false
+        return host.regionMatches(diff, domain, 0, domain.length, ignoreCase = true)
     }
 
     fun emptyResponse(): WebResourceResponse =
-        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
 }

@@ -26,7 +26,7 @@ object Diagnostics {
             ?.filter { it.isNotBlank() }
             .orEmpty()
         val updated = (listOf(entry) + previous).take(MAX_EVENTS).joinToString("\n")
-        prefs.edit().putString(KEY_EVENT, updated).commit()
+        prefs.edit().putString(KEY_EVENT, updated).apply()
     }
 
     /** Stores uncaught exceptions before the process goes down, then lets the system handle them. */
