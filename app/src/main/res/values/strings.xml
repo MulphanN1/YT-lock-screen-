@@ -53,6 +53,7 @@
     <string name="settings_crash_log_summary">Why the app stopped last time</string>
     <string name="settings_crash_log_empty">No crashes recorded</string>
     <string name="settings_copy">Copy</string>
+    <string name="settings_share">Share</string>
     <string name="settings_about">About</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_version_build">Version %1$s (build %2$d)</string>

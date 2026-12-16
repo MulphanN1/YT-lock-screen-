@@ -241,6 +241,17 @@ class SettingsActivity : AppCompatActivity() {
                     context.getSystemService(ClipboardManager::class.java)
                         .setPrimaryClip(ClipData.newPlainText(getString(R.string.settings_crash_log), report))
                 }
+                dialog.setNegativeButton(R.string.settings_share) { _, _ ->
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, getString(R.string.settings_crash_log))
+                        putExtra(Intent.EXTRA_TEXT, report)
+                    }
+                    try {
+                        startActivity(Intent.createChooser(send, getString(R.string.settings_share)))
+                    } catch (_: ActivityNotFoundException) {
+                    }
+                }
             }
             dialog.show()
         }

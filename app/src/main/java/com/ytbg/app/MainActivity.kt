@@ -154,6 +154,13 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     private val handler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    /** Frees Chromium's in-memory image/tile cache once the app stays backgrounded, without hurting quick app switches. */
+    private val trimBackgroundCache = Runnable {
+        if (!isDestroyed && !isFinishing && !started) {
+            webView.clearCache(false)
+            Diagnostics.recordSnapshot(this, "bg-trim", started = false, playing = PlayerBridge.info.playing)
+        }
+    }
     private val pollState = object : Runnable {
         override fun run() {
             if (isDestroyed || isFinishing || suspended) return
@@ -291,9 +298,6 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             loadWithOverviewMode = true
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                offscreenPreRaster = true
-            }
             // Without the WebView markers YouTube serves the normal mobile site
             // and Google sign-in is less likely to be refused.
             userAgentString = userAgentString
@@ -746,6 +750,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     override fun onStart() {
         super.onStart()
         started = true
+        handler.removeCallbacks(trimBackgroundCache)
         NotificationManagerCompat.from(this).cancel(SIGN_IN_NOTIFICATION_ID)
         wake()
         webView.onResume()
@@ -802,7 +807,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         } else {
             // Also when the screen turns off: the activity stops then too.
             lowQualityWanted = Prefs.isLowQualityInBackground(this)
+            handler.removeCallbacks(trimBackgroundCache)
+            handler.postDelayed(trimBackgroundCache, BG_CACHE_TRIM_DELAY_MS)
         }
+        Diagnostics.recordSnapshot(this, "onStop", started = false, playing = PlayerBridge.info.playing)
         scheduleIdleSuspend()
         super.onStop()
     }
@@ -819,8 +827,13 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // Ignore routine UI_HIDDEN (20), RUNNING_LOW (10) and normal background LRU (40):
-        // Huawei/Honor fire TRIM_MEMORY_BACKGROUND aggressively on every app switch.
+        if (level == TRIM_MEMORY_UI_HIDDEN) return
+        // While backgrounded, gently drop WebView's RAM cache even on TRIM_MEMORY_BACKGROUND (40)
+        // so Huawei/Honor don't SIGKILL the process for exceeding ~300MB RSS, without forcing page reloads.
+        if (!started && level >= TRIM_MEMORY_BACKGROUND) {
+            webView.clearCache(false)
+        }
+        Diagnostics.recordSnapshot(this, "trim($level)", started = started, playing = PlayerBridge.info.playing)
         val severe = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE
         if (!severe) return
         savePlayback(PlayerBridge.info, force = true)
@@ -838,7 +851,8 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
         Diagnostics.note(
             this,
-            getString(if (now) R.string.diag_low_memory_reloaded else R.string.diag_low_memory_pending, level),
+            getString(if (now) R.string.diag_low_memory_reloaded else R.string.diag_low_memory_pending, level) +
+                " (${Diagnostics.currentRssMb()}MB)",
         )
     }
 
@@ -1064,7 +1078,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         private const val IDLE_SUSPEND_MS = 60_000L
 
         /** In the background the page is replaced by a fresh one after this many videos. */
-        private const val FRESH_PAGE_VIDEOS = 10
+        private const val FRESH_PAGE_VIDEOS = 6
+
+        /** Wait after backgrounding before clearing WebView RAM cache so quick app switches stay instant. */
+        private const val BG_CACHE_TRIM_DELAY_MS = 12_000L
 
         /** Repeated "memory critical" signals reload the page at most this often. */
         private const val FRESH_LOAD_INTERVAL_MS = 2 * 60_000L

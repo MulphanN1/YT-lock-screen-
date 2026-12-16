@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import java.io.File
 import java.text.DateFormat
 import java.util.Date
 
@@ -14,8 +15,36 @@ import java.util.Date
 object Diagnostics {
     private const val KEY_EVENT = "diag_event"
     private const val KEY_CRASH = "diag_crash"
-    private const val MAX_EVENTS = 5
-    private const val MAX_EXITS = 3
+    private const val KEY_SNAPSHOT = "diag_snapshot"
+    private const val MAX_EVENTS = 15
+    private const val MAX_EXITS = 5
+
+    /** Current resident set size (RSS) of this process in MB, read directly from /proc/self/status. */
+    fun currentRssMb(): Int {
+        return try {
+            val line = File("/proc/self/status").useLines { lines ->
+                lines.firstOrNull { it.startsWith("VmRSS:") }
+            } ?: return 0
+            val kb = line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: return 0
+            (kb / 1024L).toInt()
+        } catch (_: Exception) {
+            0
+        }
+    }
+
+    /** Saves the latest lightweight state & RAM snapshot so post-SIGKILL logs show what happened right before death. */
+    fun recordSnapshot(context: Context, tag: String, started: Boolean, playing: Boolean) {
+        try {
+            val rss = currentRssMb()
+            val state = "${if (started) "fg" else "bg"}/${if (playing) "play" else "pause"}"
+            val entry = "${time(System.currentTimeMillis())} $tag ($state, rss ${rss}MB)"
+            context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_SNAPSHOT, entry)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
 
     /** Remembers the latest notable events, e.g. the page process crashing or low memory. */
     fun note(context: Context, text: String) {
@@ -49,13 +78,16 @@ object Diagnostics {
     fun report(context: Context): String? {
         val prefs = context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
         val lines = mutableListOf<String>()
+        val header = "Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT}) · build ${BuildConfig.BUILD_NUMBER} · rss ${currentRssMb()}MB"
+        lines.add(header)
+        prefs.getString(KEY_SNAPSHOT, null)?.let { lines.add("Last state: $it") }
         prefs.getString(KEY_CRASH, null)?.let { lines.add(context.getString(R.string.diag_crash, it)) }
         prefs.getString(KEY_EVENT, null)
             ?.lines()
             ?.filter { it.isNotBlank() }
             ?.forEach { lines.add(context.getString(R.string.diag_event, it)) }
         lastProcessExits(context).forEach { lines.add(context.getString(R.string.diag_process, it)) }
-        return lines.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        return lines.takeIf { it.size > 1 }?.joinToString("\n")
     }
 
     /** Android 11+ keeps the reasons the previous processes ended (low memory, crash, killed...). */

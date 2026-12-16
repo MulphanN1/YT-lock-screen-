@@ -52,6 +52,7 @@
     <string name="settings_crash_log_summary">Почему приложение остановилось в прошлый раз</string>
     <string name="settings_crash_log_empty">Сбоев пока не записано</string>
     <string name="settings_copy">Копировать</string>
+    <string name="settings_share">Поделиться</string>
     <string name="settings_about">О приложении</string>
     <string name="settings_version">Версия %1$s</string>
     <string name="settings_version_build">Версия %1$s (сборка %2$d)</string>
