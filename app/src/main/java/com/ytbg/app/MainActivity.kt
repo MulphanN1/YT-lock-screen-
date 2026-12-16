@@ -62,6 +62,7 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.Listener {
 
@@ -152,6 +153,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var lastBridgeReportAt = 0L
 
     private val handler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
     private val pollState = object : Runnable {
         override fun run() {
             if (isDestroyed || isFinishing || suspended) return
@@ -289,6 +291,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             loadWithOverviewMode = true
             useWideViewPort = true
             cacheMode = WebSettings.LOAD_DEFAULT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                offscreenPreRaster = true
+            }
             // Without the WebView markers YouTube serves the normal mobile site
             // and Google sign-in is less likely to be refused.
             userAgentString = userAgentString
@@ -444,7 +449,6 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         webView.keepPlayingInBackground = enabled
         setupWebView()
         if (fallbackHome) webView.clearCache(true)
-        if (!started && enabled) webView.settings.loadsImagesAutomatically = false
         schedulePoll()
         // Only reopen the track if it was playing: opening a video starts it.
         webView.loadUrl(recoverUrl ?: HOME_URL)
@@ -493,11 +497,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
      * away with everything it piled up over hours of autoplay; the music pauses only for
      * the moment the new page loads. Returns false when not on a video.
      */
-    private fun loadFresh(): Boolean {
-        val url = webView.url?.takeIf(::isWatchUrl) ?: lastWatchUrl ?: return false
+    private fun loadFresh(allowFallbackLastUrl: Boolean = false): Boolean {
+        val currentWatch = webView.url?.takeIf(::isWatchUrl)
+        val url = currentWatch ?: (if (allowFallbackLastUrl) lastWatchUrl else null) ?: return false
         freshLoadPending = false
         lastFreshLoadAt = SystemClock.elapsedRealtime()
-        webView.clearCache(false)
         webView.loadUrl(withPosition(url, PlayerBridge.info.expectedPosition()))
         return true
     }
@@ -558,9 +562,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         lastVideoId = videoId
         stallReloadCountForVideo = 0
         webView.url?.takeIf(::isWatchUrl)?.let { lastWatchUrl = it }
-        // Between tracks a reload is barely noticeable. Without a memory warning it is done only unseen.
+        // Never force a full page reload while the user is actively interacting in the foreground.
         videosSinceLoad++
-        if (freshLoadPending || (!started && videosSinceLoad > FRESH_PAGE_VIDEOS)) {
+        if (!started && (freshLoadPending || videosSinceLoad > FRESH_PAGE_VIDEOS)) {
             if (loadFresh()) return
         }
         loadSkipSegments(videoId)
@@ -745,7 +749,6 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         NotificationManagerCompat.from(this).cancel(SIGN_IN_NOTIFICATION_ID)
         wake()
         webView.onResume()
-        webView.settings.loadsImagesAutomatically = true
         webView.evaluateJavascript(Scripts.visible(true), null)
         lowQualityWanted = false
         if (lowQualityActive) {
@@ -788,13 +791,15 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         glowAnimator?.cancel()
         webView.evaluateJavascript(Scripts.visible(false), null)
         savePlayback(PlayerBridge.info, force = true)
-        CookieManager.getInstance().flush()
+        ioExecutor.execute {
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {
+            }
+        }
         if (!enabled) {
             pauseInBackground()
         } else {
-            // Nobody sees the recommendations autoplay keeps loading: skip their thumbnails.
-            // Turning images back on in onStart loads the missing ones.
-            webView.settings.loadsImagesAutomatically = false
             // Also when the screen turns off: the activity stops then too.
             lowQualityWanted = Prefs.isLowQualityInBackground(this)
         }
@@ -814,14 +819,14 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // UI_HIDDEN only means the app went to the background; the others are memory pressure.
-        if (level < TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) return
+        // Ignore routine UI_HIDDEN (20), RUNNING_LOW (10) and normal background LRU (40):
+        // Huawei/Honor fire TRIM_MEMORY_BACKGROUND aggressively on every app switch.
+        val severe = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE
+        if (!severe) return
         savePlayback(PlayerBridge.info, force = true)
-        webView.clearCache(false)
-        // Only reload mid-track on truly critical pressure (RUNNING_CRITICAL=15 or COMPLETE=80),
-        // never on routine background LRU notifications like TRIM_MEMORY_BACKGROUND (40).
         val critical = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
-        val now = critical && PlayerBridge.info.playing &&
+        if (critical) webView.clearCache(false)
+        val now = critical && !started && PlayerBridge.info.playing &&
             SystemClock.elapsedRealtime() - lastFreshLoadAt > FRESH_LOAD_INTERVAL_MS && loadFresh()
         if (!now) {
             freshLoadPending = true
@@ -861,8 +866,10 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private fun hasInternet(): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return true
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        // VPN transports (e.g. Happ/sing-box) may omit NET_CAPABILITY_VALIDATED while online.
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
     }
 
     private fun onNetworkStateChanged() {
@@ -890,12 +897,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         if (brokenPage) {
             mainFrameError = false
             wake()
-            if (loadFresh()) {
+            if (loadFresh(allowFallbackLastUrl = true)) {
                 Diagnostics.note(this, getString(R.string.diag_network_recovered))
             }
             return
         }
-        if (isWatchUrl(webView.url) || lastWatchUrl != null) {
+        if (isWatchUrl(webView.url)) {
             wake()
             webView.evaluateJavascript(Scripts.RECOVER_NETWORK, null)
             Diagnostics.note(this, getString(R.string.diag_network_recovered))
@@ -930,6 +937,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         ringAnimator?.cancel()
         colorAnimator?.cancel()
         glowAnimator?.cancel()
+        ioExecutor.shutdown()
         CookieManager.getInstance().flush()
         destroyWebView(webView)
         super.onDestroy()

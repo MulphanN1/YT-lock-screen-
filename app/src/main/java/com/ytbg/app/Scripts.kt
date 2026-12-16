@@ -261,7 +261,7 @@ object Scripts {
     } catch (e) {}
     if (!v) return;
     try {
-      if (!v.error && isFinite(v.currentTime) && v.currentTime > 0.15) {
+      if (!v.error && v.readyState >= 2 && isFinite(v.currentTime) && v.currentTime > 0.25) {
         v.currentTime = v.currentTime - 0.05;
       }
       var p = v.play && v.play();
@@ -288,7 +288,7 @@ object Scripts {
       if (!cur.error && stallRetries === 0) {
         stallRetries = 1;
         nudgeVideo(cur);
-        scheduleStallCheck(cur, 6500);
+        scheduleStallCheck(cur, 8500);
       } else {
         stallRetries = 0;
         notifyStalled(cur.error ? 'error' : 'stalled');
@@ -325,9 +325,9 @@ object Scripts {
       if (v.paused && n !== 'error') return;
       if (n === 'error') {
         stallRetries = 1;
-        scheduleStallCheck(v, 1500);
+        scheduleStallCheck(v, 2500);
       } else if (!stallTimer) {
-        scheduleStallCheck(v, 5500);
+        scheduleStallCheck(v, 9000);
       }
     }, true);
   });
@@ -375,7 +375,14 @@ object Scripts {
     return o;
   }
   var parse = JSON.parse;
-  JSON.parse = function () { return prune(parse.apply(this, arguments)); };
+  JSON.parse = function (text) {
+    var res = parse.apply(this, arguments);
+    if (typeof text === 'string' && text.length > 200 &&
+        (text.indexOf('adPlacements') !== -1 || text.indexOf('playerAds') !== -1 || text.indexOf('adSlots') !== -1)) {
+      return prune(res);
+    }
+    return res;
+  };
   var json = Response.prototype.json;
   Response.prototype.json = function () { return json.apply(this, arguments).then(prune); };
   var initial;
@@ -454,7 +461,7 @@ object Scripts {
   var box = null, ctx = null, shown = false, lastTime = -1, lastMask = '';
   var dark = false, darkCheckedAt = 0, sent = null;
   var boundsDirty = true, boundsCheckedAt = 0, lastRectValid = false;
-  var rafPending = false;
+  var rafPending = false, interactingUntil = 0;
 
   function create() {
     box = document.createElement('div');
@@ -479,7 +486,14 @@ object Scripts {
       updateBounds(document.querySelector('.html5-video-player video') || document.querySelector('video'));
     });
   }
-  window.addEventListener('scroll', markBoundsDirty, { passive: true, capture: true });
+  function markInteracting() {
+    interactingUntil = Date.now() + 500;
+  }
+  window.addEventListener('touchstart', markInteracting, { passive: true, capture: true });
+  window.addEventListener('scroll', function () {
+    markInteracting();
+    markBoundsDirty();
+  }, { passive: true, capture: true });
   window.addEventListener('resize', markBoundsDirty, { passive: true });
   try {
     var mq = matchMedia('(prefers-color-scheme: dark)');
@@ -552,10 +566,11 @@ object Scripts {
   var timer = null;
   function tick() {
     if (!window.__ytbgVisible) return;
+    var now = Date.now();
+    if (now < interactingUntil) return;
     if (location.pathname.indexOf('/watch') !== 0 || document.fullscreenElement) return hide();
     var v = document.querySelector('.html5-video-player video') || document.querySelector('video');
-    if (!v || v.readyState < 2 || !v.videoWidth) return hide();
-    var now = Date.now();
+    if (!v || v.readyState < 3 || !v.videoWidth) return hide();
     if (now - darkCheckedAt > 5000) { dark = pageIsDark(); darkCheckedAt = now; }
     if (!dark) return hide();
     if (!box) create();
@@ -563,7 +578,7 @@ object Scripts {
       if (!updateBounds(v)) return;
     }
 
-    if (v.currentTime !== lastTime) {
+    if (!v.paused && v.currentTime !== lastTime) {
       lastTime = v.currentTime;
       // Blend into the previous frames so the light drifts instead of flickering.
       ctx.globalAlpha = shown ? 0.35 : 1;
@@ -587,13 +602,13 @@ object Scripts {
   window.__ytbgSetVisible = function (visible) {
     if (visible) {
       boundsDirty = true;
-      if (!timer) timer = setInterval(tick, 320);
+      if (!timer) timer = setInterval(tick, 900);
     } else {
       if (timer) { clearInterval(timer); timer = null; }
       hide();
     }
   };
-  if (window.__ytbgVisible) timer = setInterval(tick, 320);
+  if (window.__ytbgVisible) timer = setInterval(tick, 900);
 })();
 """
 

@@ -7,7 +7,12 @@ import java.io.ByteArrayInputStream
 /** Network-level blocking of ad and ad-tracking requests made by the YouTube page. */
 object AdBlock {
 
-    private val EMPTY_BYTES = ByteArray(0)
+    private val EMPTY_JSON_BYTES = "{}".toByteArray(Charsets.UTF_8)
+
+    private val BLOCKED_HEADERS = mapOf(
+        "Access-Control-Allow-Origin" to "*",
+        "Cache-Control" to "public, max-age=3600",
+    )
 
     private val AD_HOSTS = arrayOf(
         "doubleclick.net",
@@ -52,5 +57,12 @@ object AdBlock {
     }
 
     fun emptyResponse(): WebResourceResponse =
-        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(EMPTY_BYTES))
+        WebResourceResponse(
+            "application/json",
+            "utf-8",
+            200,
+            "OK",
+            BLOCKED_HEADERS,
+            ByteArrayInputStream(EMPTY_JSON_BYTES),
+        )
 }
