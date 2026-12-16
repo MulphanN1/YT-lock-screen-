@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Keys and defaults must match Prefs.kt. -->
+<PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto">
+
+    <PreferenceCategory
+        app:iconSpaceReserved="false"
+        app:title="@string/settings_adv_memory">
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:iconSpaceReserved="false"
+            app:key="bg_cache_trim"
+            app:summary="@string/settings_adv_bg_cache_trim_summary"
+            app:title="@string/settings_adv_bg_cache_trim" />
+
+        <ListPreference
+            app:defaultValue="6"
+            app:entries="@array/fresh_page_videos_names"
+            app:entryValues="@array/fresh_page_videos_values"
+            app:iconSpaceReserved="false"
+            app:key="fresh_page_videos"
+            app:title="@string/settings_adv_fresh_page_videos"
+            app:useSimpleSummaryProvider="true" />
+
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:iconSpaceReserved="false"
+            app:key="keep_renderer_priority"
+            app:summary="@string/settings_adv_renderer_priority_summary"
+            app:title="@string/settings_adv_renderer_priority" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:iconSpaceReserved="false"
+        app:title="@string/settings_adv_tuning">
+
+        <ListPreference
+            app:defaultValue="9000"
+            app:entries="@array/stall_timeout_names"
+            app:entryValues="@array/stall_timeout_values"
+            app:iconSpaceReserved="false"
+            app:key="stall_timeout_ms"
+            app:title="@string/settings_adv_stall_timeout"
+            app:useSimpleSummaryProvider="true" />
+
+        <ListPreference
+            app:defaultValue="900"
+            app:entries="@array/ambient_interval_names"
+            app:entryValues="@array/ambient_interval_values"
+            app:iconSpaceReserved="false"
+            app:key="ambient_interval_ms"
+            app:title="@string/settings_adv_ambient_interval"
+            app:useSimpleSummaryProvider="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:iconSpaceReserved="false"
+        app:title="@string/settings_adv_actions">
+
+        <Preference
+            app:iconSpaceReserved="false"
+            app:key="clear_webview_cache"
+            app:summary="@string/settings_adv_clear_cache_summary"
+            app:title="@string/settings_adv_clear_cache" />
+    </PreferenceCategory>
+</PreferenceScreen>

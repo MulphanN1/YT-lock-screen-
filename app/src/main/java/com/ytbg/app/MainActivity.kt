@@ -85,6 +85,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var ambient = true
     private var ambientStrength = 0.55f
     private var networkRecovery = true
+    private var bgCacheTrim = true
+    private var freshPageVideos = 6
+    private var rendererImportant = true
+    private var stallTimeoutMs = 9000L
+    private var ambientIntervalMs = 900
 
     /** Network Watchdog state: recovers stalled playback after tunnels, metro or weak signal. */
     private var networkOffline = false
@@ -241,6 +246,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         ambient = Prefs.isAmbientEnabled(this)
         ambientStrength = Prefs.ambientStrength(this)
         networkRecovery = Prefs.isNetworkRecoveryEnabled(this)
+        bgCacheTrim = Prefs.isBgCacheTrimEnabled(this)
+        freshPageVideos = Prefs.freshPageVideos(this)
+        rendererImportant = Prefs.isRendererImportant(this)
+        stallTimeoutMs = Prefs.stallTimeoutMs(this)
+        ambientIntervalMs = Prefs.ambientIntervalMs(this)
         registerNetworkCallback()
         glowColors = IntArray(3) { ContextCompat.getColor(this, R.color.header_bg) }
         glowTint.colors = glowColors.copyOf()
@@ -307,8 +317,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
         webView.addJavascriptInterface(JsBridge(), "YTBG")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            // Keep the page's renderer from being killed first when memory gets low in the background.
-            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+            applyRendererPriority()
         }
 
         installPageScript()
@@ -380,7 +389,8 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                 view.evaluateJavascript(
                     Scripts.visible(started) +
                         Scripts.ambientStrength(ambientStrength) +
-                        Scripts.networkRecovery(networkRecovery),
+                        Scripts.networkRecovery(networkRecovery) +
+                        Scripts.advancedTuning(stallTimeoutMs, ambientIntervalMs),
                     null,
                 )
             }
@@ -560,6 +570,33 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             webView.evaluateJavascript(Scripts.networkRecovery(networkRecovery), null)
             if (!networkRecovery) recoverOnNetworkReturn = false
         }
+        bgCacheTrim = Prefs.isBgCacheTrimEnabled(this)
+        freshPageVideos = Prefs.freshPageVideos(this)
+        val newRendererImportant = Prefs.isRendererImportant(this)
+        if (newRendererImportant != rendererImportant) {
+            rendererImportant = newRendererImportant
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) applyRendererPriority()
+        }
+        val newStallMs = Prefs.stallTimeoutMs(this)
+        val newAmbientMs = Prefs.ambientIntervalMs(this)
+        if (newStallMs != stallTimeoutMs || newAmbientMs != ambientIntervalMs) {
+            stallTimeoutMs = newStallMs
+            ambientIntervalMs = newAmbientMs
+            webView.evaluateJavascript(Scripts.advancedTuning(stallTimeoutMs, ambientIntervalMs), null)
+        }
+        if (Prefs.consumeForceCacheReload(this)) {
+            webView.clearCache(true)
+            webView.reload()
+        }
+    }
+
+    private fun applyRendererPriority() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (rendererImportant) {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        } else {
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+        }
     }
 
     private fun onVideoChanged(videoId: String) {
@@ -568,7 +605,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         webView.url?.takeIf(::isWatchUrl)?.let { lastWatchUrl = it }
         // Never force a full page reload while the user is actively interacting in the foreground.
         videosSinceLoad++
-        if (!started && (freshLoadPending || videosSinceLoad > FRESH_PAGE_VIDEOS)) {
+        if (!started && (freshLoadPending || (freshPageVideos > 0 && videosSinceLoad > freshPageVideos))) {
             if (loadFresh()) return
         }
         loadSkipSegments(videoId)
@@ -808,7 +845,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             // Also when the screen turns off: the activity stops then too.
             lowQualityWanted = Prefs.isLowQualityInBackground(this)
             handler.removeCallbacks(trimBackgroundCache)
-            handler.postDelayed(trimBackgroundCache, BG_CACHE_TRIM_DELAY_MS)
+            if (bgCacheTrim) handler.postDelayed(trimBackgroundCache, BG_CACHE_TRIM_DELAY_MS)
         }
         Diagnostics.recordSnapshot(this, "onStop", started = false, playing = PlayerBridge.info.playing)
         scheduleIdleSuspend()
@@ -830,7 +867,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         if (level == TRIM_MEMORY_UI_HIDDEN) return
         // While backgrounded, gently drop WebView's RAM cache even on TRIM_MEMORY_BACKGROUND (40)
         // so Huawei/Honor don't SIGKILL the process for exceeding ~300MB RSS, without forcing page reloads.
-        if (!started && level >= TRIM_MEMORY_BACKGROUND) {
+        if (!started && bgCacheTrim && level >= TRIM_MEMORY_BACKGROUND) {
             webView.clearCache(false)
         }
         Diagnostics.recordSnapshot(this, "trim($level)", started = started, playing = PlayerBridge.info.playing)

@@ -17,6 +17,11 @@ object Scripts {
     /** Enables or disables automatic stall / network-drop recovery on the page. */
     fun networkRecovery(enabled: Boolean): String = "window.__ytbgNetRecovery=$enabled;"
 
+    /** Applies advanced runtime tuning (stall timeout and ambient tick interval). */
+    fun advancedTuning(stallTimeoutMs: Long, ambientIntervalMs: Int): String =
+        "window.__ytbgStallMs=$stallTimeoutMs;window.__ytbgAmbientMs=$ambientIntervalMs;" +
+            "if(window.__ytbgRestartAmbient)window.__ytbgRestartAmbient();"
+
     /**
      * Injected into every page at document start. Makes the page believe it is always
      * visible (so YouTube does not pause itself) and reports play/pause state to Android.
@@ -327,7 +332,8 @@ object Scripts {
         stallRetries = 1;
         scheduleStallCheck(v, 2500);
       } else if (!stallTimer) {
-        scheduleStallCheck(v, 9000);
+        var waitMs = (typeof window.__ytbgStallMs === 'number' && window.__ytbgStallMs >= 3000) ? window.__ytbgStallMs : 9000;
+        scheduleStallCheck(v, waitMs);
       }
     }, true);
   });
@@ -599,16 +605,27 @@ object Scripts {
     if (!shown || box.style.opacity !== opacity) { box.style.opacity = opacity; shown = true; }
   }
 
+  function ambientDelay() {
+    var ms = window.__ytbgAmbientMs;
+    return (typeof ms === 'number' && ms >= 300) ? ms : 900;
+  }
+  function startAmbientTimer() {
+    if (timer) clearInterval(timer);
+    timer = setInterval(tick, ambientDelay());
+  }
+  window.__ytbgRestartAmbient = function () {
+    if (window.__ytbgVisible && timer) startAmbientTimer();
+  };
   window.__ytbgSetVisible = function (visible) {
     if (visible) {
       boundsDirty = true;
-      if (!timer) timer = setInterval(tick, 900);
+      if (!timer) startAmbientTimer();
     } else {
       if (timer) { clearInterval(timer); timer = null; }
       hide();
     }
   };
-  if (window.__ytbgVisible) timer = setInterval(tick, 900);
+  if (window.__ytbgVisible) startAmbientTimer();
 })();
 """
 

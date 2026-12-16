@@ -5,6 +5,20 @@
 
     <PreferenceCategory
         app:iconSpaceReserved="false"
+        app:title="@string/settings_general">
+
+        <ListPreference
+            app:defaultValue="system"
+            app:entries="@array/app_language_names"
+            app:entryValues="@array/app_language_values"
+            app:iconSpaceReserved="false"
+            app:key="app_language"
+            app:title="@string/settings_language"
+            app:useSimpleSummaryProvider="true" />
+    </PreferenceCategory>
+
+    <PreferenceCategory
+        app:iconSpaceReserved="false"
         app:title="@string/settings_playback">
 
         <SwitchPreferenceCompat
@@ -107,6 +121,12 @@
             app:key="crash_log"
             app:summary="@string/settings_crash_log_summary"
             app:title="@string/settings_crash_log" />
+
+        <Preference
+            app:iconSpaceReserved="false"
+            app:key="advanced_settings"
+            app:summary="@string/settings_advanced_summary"
+            app:title="@string/settings_advanced" />
     </PreferenceCategory>
 
     <PreferenceCategory

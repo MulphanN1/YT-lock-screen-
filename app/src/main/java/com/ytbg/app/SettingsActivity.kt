@@ -19,10 +19,13 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
+import androidx.core.os.LocaleListCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
+import androidx.preference.ListPreference
 import androidx.preference.MultiSelectListPreference
 import androidx.preference.Preference
 import androidx.preference.PreferenceFragmentCompat
@@ -43,19 +46,34 @@ class SettingsActivity : AppCompatActivity() {
             insets
         }
 
-        findViewById<MaterialToolbar>(R.id.toolbar).apply {
+        val toolbar = findViewById<MaterialToolbar>(R.id.toolbar).apply {
             setTitle(R.string.settings_title)
             setTitleTextColor(ContextCompat.getColor(context, R.color.text_primary))
             setNavigationIcon(R.drawable.ic_back)
             setNavigationContentDescription(R.string.close)
-            setNavigationOnClickListener { finish() }
+            setNavigationOnClickListener { onBackPressedDispatcher.onBackPressed() }
+        }
+
+        supportFragmentManager.addOnBackStackChangedListener {
+            val inAdvanced = supportFragmentManager.backStackEntryCount > 0
+            toolbar.setTitle(if (inAdvanced) R.string.settings_advanced else R.string.settings_title)
         }
 
         if (savedInstanceState == null) {
             supportFragmentManager.beginTransaction()
                 .replace(R.id.settingsContainer, SettingsFragment())
                 .commit()
+        } else {
+            val inAdvanced = supportFragmentManager.backStackEntryCount > 0
+            toolbar.setTitle(if (inAdvanced) R.string.settings_advanced else R.string.settings_title)
         }
+    }
+
+    fun openAdvancedSettings() {
+        supportFragmentManager.beginTransaction()
+            .replace(R.id.settingsContainer, AdvancedSettingsFragment())
+            .addToBackStack("advanced")
+            .commit()
     }
 
     class SettingsFragment : PreferenceFragmentCompat() {
@@ -80,6 +98,17 @@ class SettingsActivity : AppCompatActivity() {
             preferenceManager.sharedPreferencesName = Prefs.FILE
             setPreferencesFromResource(R.xml.settings, rootKey)
 
+            findPreference<ListPreference>(Prefs.KEY_APP_LANGUAGE)?.setOnPreferenceChangeListener { _, newValue ->
+                val tag = newValue as? String ?: "system"
+                val locales = if (tag == "system") {
+                    LocaleListCompat.getEmptyLocaleList()
+                } else {
+                    LocaleListCompat.forLanguageTags(tag)
+                }
+                AppCompatDelegate.setApplicationLocales(locales)
+                true
+            }
+
             findPreference<MultiSelectListPreference>(Prefs.KEY_SPONSOR_CATEGORIES)?.summaryProvider =
                 Preference.SummaryProvider<MultiSelectListPreference> { preference ->
                     val names = preference.entryValues.indices
@@ -102,6 +131,10 @@ class SettingsActivity : AppCompatActivity() {
             }
             findPreference<Preference>("crash_log")?.setOnPreferenceClickListener {
                 showCrashLog()
+                true
+            }
+            findPreference<Preference>("advanced_settings")?.setOnPreferenceClickListener {
+                (activity as? SettingsActivity)?.openAdvancedSettings()
                 true
             }
             findPreference<Preference>("version")?.summary =
@@ -262,6 +295,19 @@ class SettingsActivity : AppCompatActivity() {
                 .setMessage(message)
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
+        }
+    }
+
+    class AdvancedSettingsFragment : PreferenceFragmentCompat() {
+        override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+            preferenceManager.sharedPreferencesName = Prefs.FILE
+            setPreferencesFromResource(R.xml.settings_advanced, rootKey)
+
+            findPreference<Preference>("clear_webview_cache")?.setOnPreferenceClickListener {
+                Prefs.requestForceCacheReload(requireContext())
+                Toast.makeText(requireContext(), R.string.settings_adv_cache_cleared, Toast.LENGTH_SHORT).show()
+                true
+            }
         }
     }
 }

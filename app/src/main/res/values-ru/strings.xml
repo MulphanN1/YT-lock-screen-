@@ -20,6 +20,23 @@
     <string name="close">Закрыть</string>
 
     <string name="settings_title">Настройки</string>
+    <string name="settings_general">Общие</string>
+    <string name="settings_language">Язык приложения</string>
+    <string name="settings_advanced">Продвинутые настройки</string>
+    <string name="settings_advanced_summary">Память, кэш WebView, таймауты сети, нагрузка на GPU</string>
+    <string name="settings_adv_memory">Память и стабильность</string>
+    <string name="settings_adv_bg_cache_trim">Чистить RAM-кэш в фоне</string>
+    <string name="settings_adv_bg_cache_trim_summary">Освобождает кэш Chromium через 12 сек в фоне, чтобы система не убивала плеер по памяти</string>
+    <string name="settings_adv_fresh_page_videos">Обновление страницы в фоне</string>
+    <string name="settings_adv_renderer_priority">Высокий приоритет процесса страницы</string>
+    <string name="settings_adv_renderer_priority_summary">Защищает плеер от раннего выгружения; выключи, если система убивает всё приложение целиком</string>
+    <string name="settings_adv_tuning">Сеть и графика</string>
+    <string name="settings_adv_stall_timeout">Таймаут зависания буфера</string>
+    <string name="settings_adv_ambient_interval">Частота подсветки Ambient</string>
+    <string name="settings_adv_actions">Обслуживание</string>
+    <string name="settings_adv_clear_cache">Очистить кэш WebView и перезагрузить</string>
+    <string name="settings_adv_clear_cache_summary">Сбрасывает кэш JS и превью, не трогая вход в аккаунт Google</string>
+    <string name="settings_adv_cache_cleared">Кэш очистится при возврате на экран плеера</string>
     <string name="settings_playback">Воспроизведение</string>
     <string name="settings_ambient">Подсветка вокруг видео</string>
     <string name="settings_ambient_summary">Размытое свечение цветов видео над плеером и под ним. Работает в тёмной теме</string>

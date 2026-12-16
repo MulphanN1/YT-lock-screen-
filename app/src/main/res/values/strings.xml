@@ -21,6 +21,23 @@
     <string name="close">Close</string>
 
     <string name="settings_title">Settings</string>
+    <string name="settings_general">General</string>
+    <string name="settings_language">App language</string>
+    <string name="settings_advanced">Advanced</string>
+    <string name="settings_advanced_summary">Memory trim, WebView cache, network timeouts, GPU tuning</string>
+    <string name="settings_adv_memory">Memory &amp; stability</string>
+    <string name="settings_adv_bg_cache_trim">Trim RAM cache in background</string>
+    <string name="settings_adv_bg_cache_trim_summary">Clears Chromium in-memory tile cache 12 s after leaving the app to prevent OS SIGKILL</string>
+    <string name="settings_adv_fresh_page_videos">Background page refresh interval</string>
+    <string name="settings_adv_renderer_priority">Keep page renderer high priority</string>
+    <string name="settings_adv_renderer_priority_summary">Protects the player from early kills; turn off if the whole app gets killed on low RAM</string>
+    <string name="settings_adv_tuning">Network &amp; GPU</string>
+    <string name="settings_adv_stall_timeout">Buffer stall timeout</string>
+    <string name="settings_adv_ambient_interval">Ambient glow update rate</string>
+    <string name="settings_adv_actions">Maintenance</string>
+    <string name="settings_adv_clear_cache">Clear WebView cache &amp; reload</string>
+    <string name="settings_adv_clear_cache_summary">Clears cached JS and thumbnails without signing you out of Google</string>
+    <string name="settings_adv_cache_cleared">Cache will be cleared when you return to the player</string>
     <string name="settings_playback">Playback</string>
     <string name="settings_ambient">Ambient lighting</string>
     <string name="settings_ambient_summary">A blurred glow in the video\'s colours above and below the player. Dark theme only</string>

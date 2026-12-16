@@ -10,4 +10,31 @@
         <item>Превью «в этом видео»</item>
         <item>Отступления не по теме</item>
     </string-array>
+
+    <string-array name="app_language_names">
+        <item>Как в системе</item>
+        <item>Русский</item>
+        <item>English</item>
+    </string-array>
+
+    <string-array name="fresh_page_videos_names">
+        <item>Выкл</item>
+        <item>Каждые 4 трека</item>
+        <item>Каждые 6 треков (по умолч.)</item>
+        <item>Каждые 10 треков</item>
+        <item>Каждые 20 треков</item>
+    </string-array>
+
+    <string-array name="stall_timeout_names">
+        <item>6 сек (быстрый Wi-Fi)</item>
+        <item>9 сек (баланс)</item>
+        <item>14 сек (VPN с высоким пингом)</item>
+        <item>20 сек (слабая сеть)</item>
+    </string-array>
+
+    <string-array name="ambient_interval_names">
+        <item>Плавно (400 мс)</item>
+        <item>Баланс (900 мс)</item>
+        <item>Экономно (1500 мс)</item>
+    </string-array>
 </resources>

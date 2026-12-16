@@ -28,4 +28,54 @@
         <item>selfpromo</item>
         <item>interaction</item>
     </string-array>
+
+    <string-array name="app_language_values" translatable="false">
+        <item>system</item>
+        <item>ru</item>
+        <item>en</item>
+    </string-array>
+    <string-array name="app_language_names">
+        <item>System default</item>
+        <item>Русский</item>
+        <item>English</item>
+    </string-array>
+
+    <string-array name="fresh_page_videos_values" translatable="false">
+        <item>0</item>
+        <item>4</item>
+        <item>6</item>
+        <item>10</item>
+        <item>20</item>
+    </string-array>
+    <string-array name="fresh_page_videos_names">
+        <item>Off</item>
+        <item>Every 4 tracks</item>
+        <item>Every 6 tracks (default)</item>
+        <item>Every 10 tracks</item>
+        <item>Every 20 tracks</item>
+    </string-array>
+
+    <string-array name="stall_timeout_values" translatable="false">
+        <item>6000</item>
+        <item>9000</item>
+        <item>14000</item>
+        <item>20000</item>
+    </string-array>
+    <string-array name="stall_timeout_names">
+        <item>6 s (fast Wi-Fi)</item>
+        <item>9 s (balanced)</item>
+        <item>14 s (high-ping VPN)</item>
+        <item>20 s (slow mobile)</item>
+    </string-array>
+
+    <string-array name="ambient_interval_values" translatable="false">
+        <item>400</item>
+        <item>900</item>
+        <item>1500</item>
+    </string-array>
+    <string-array name="ambient_interval_names">
+        <item>Smooth (400 ms)</item>
+        <item>Balanced (900 ms)</item>
+        <item>Eco (1500 ms)</item>
+    </string-array>
 </resources>

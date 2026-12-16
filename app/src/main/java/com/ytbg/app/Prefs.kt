@@ -16,6 +16,13 @@ object Prefs {
     const val KEY_NETWORK_RECOVERY = "network_recovery"
     const val KEY_SPONSOR_BLOCK = "sponsorblock"
     const val KEY_SPONSOR_CATEGORIES = "sponsorblock_categories"
+    const val KEY_APP_LANGUAGE = "app_language"
+    const val KEY_BG_CACHE_TRIM = "bg_cache_trim"
+    const val KEY_FRESH_PAGE_VIDEOS = "fresh_page_videos"
+    const val KEY_RENDERER_PRIORITY = "keep_renderer_priority"
+    const val KEY_STALL_TIMEOUT_MS = "stall_timeout_ms"
+    const val KEY_AMBIENT_INTERVAL_MS = "ambient_interval_ms"
+    private const val KEY_FORCE_CACHE_RELOAD = "force_cache_reload"
     private const val KEY_LAST_URL = "last_url"
     private const val KEY_LAST_POSITION = "last_position_ms"
     private const val KEY_LAST_UPDATE_CHECK = "last_update_check_ms"
@@ -52,6 +59,32 @@ object Prefs {
 
     fun sponsorCategories(context: Context): Set<String> =
         prefs(context).getStringSet(KEY_SPONSOR_CATEGORIES, DEFAULT_SPONSOR_CATEGORIES) ?: DEFAULT_SPONSOR_CATEGORIES
+
+    fun appLanguage(context: Context): String = prefs(context).getString(KEY_APP_LANGUAGE, "system") ?: "system"
+
+    fun isBgCacheTrimEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_BG_CACHE_TRIM, true)
+
+    fun freshPageVideos(context: Context): Int =
+        prefs(context).getString(KEY_FRESH_PAGE_VIDEOS, "6")?.toIntOrNull()?.coerceAtLeast(0) ?: 6
+
+    fun isRendererImportant(context: Context): Boolean = prefs(context).getBoolean(KEY_RENDERER_PRIORITY, true)
+
+    fun stallTimeoutMs(context: Context): Long =
+        prefs(context).getString(KEY_STALL_TIMEOUT_MS, "9000")?.toLongOrNull()?.coerceIn(3000L, 30000L) ?: 9000L
+
+    fun ambientIntervalMs(context: Context): Int =
+        prefs(context).getString(KEY_AMBIENT_INTERVAL_MS, "900")?.toIntOrNull()?.coerceIn(300, 3000) ?: 900
+
+    fun requestForceCacheReload(context: Context) {
+        prefs(context).edit().putBoolean(KEY_FORCE_CACHE_RELOAD, true).apply()
+    }
+
+    fun consumeForceCacheReload(context: Context): Boolean {
+        val p = prefs(context)
+        if (!p.getBoolean(KEY_FORCE_CACHE_RELOAD, false)) return false
+        p.edit().putBoolean(KEY_FORCE_CACHE_RELOAD, false).apply()
+        return true
+    }
 
     /** Where to continue after the app was closed: the watch page and the position in it. */
     fun saveLastPlayback(context: Context, url: String, positionMs: Long) {
