@@ -43,6 +43,10 @@ object AdBlock {
         "/api/stats/atr",
         "/ptracking",
         "/get_midroll_info",
+        // Telemetry: dozens of POSTs per minute competing with thumbnails on a slow VPN.
+        "/youtubei/v1/log_event",
+        "/api/stats/qoe",
+        "/csi_204",
     )
 
     fun isAd(uri: Uri): Boolean {
@@ -51,6 +55,7 @@ object AdBlock {
             if (matchesDomain(host, domain)) return true
         }
         val path = uri.path ?: return false
+        if (matchesDomain(host, "play.google.com") && path.startsWith("/log")) return true
         if (!matchesDomain(host, "youtube.com")) return false
         for (prefix in YOUTUBE_AD_PATHS) {
             if (path.startsWith(prefix)) return true

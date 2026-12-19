@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
 import android.os.Build
+import androidx.webkit.WebViewCompat
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -47,16 +48,22 @@ object Diagnostics {
         }
     }
 
-    /** Stores lightweight perf counters (page load latency, blocked ads, thumbnail errors, RAM trims). */
-    fun recordPerf(context: Context, loadMs: Long, adBlocked: Int, imgErrors: Int, bgTrims: Int) {
+    /** Stores lightweight perf counters (page load latency, network errors, page-script timings). */
+    fun recordPerf(context: Context, entry: String) {
         try {
-            val entry = "load=${loadMs}ms, adBlk=$adBlocked, imgErr=$imgErrors, trims=$bgTrims"
             context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
                 .edit()
-                .putString(KEY_PERF, entry)
+                .putString(KEY_PERF, "${time(System.currentTimeMillis())} $entry")
                 .apply()
         } catch (_: Exception) {
         }
+    }
+
+    /** Package and version of the system WebView: Huawei ships its own, often outdated one. */
+    private fun webViewVersion(context: Context): String = try {
+        WebViewCompat.getCurrentWebViewPackage(context)?.let { "${it.packageName} ${it.versionName}" } ?: "?"
+    } catch (_: Exception) {
+        "?"
     }
 
     /** Remembers the latest notable events, e.g. the page process crashing or low memory. */
@@ -93,6 +100,7 @@ object Diagnostics {
         val lines = mutableListOf<String>()
         val header = "Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT}) · build ${BuildConfig.BUILD_NUMBER} · rss ${currentRssMb()}MB"
         lines.add(header)
+        lines.add("WebView: ${webViewVersion(context)}")
         prefs.getString(KEY_SNAPSHOT, null)?.let { lines.add("Last state: $it") }
         prefs.getString(KEY_PERF, null)?.let { lines.add("Perf: $it") }
         prefs.getString(KEY_CRASH, null)?.let { lines.add(context.getString(R.string.diag_crash, it)) }

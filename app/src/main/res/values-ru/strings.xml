@@ -31,6 +31,8 @@
     <string name="settings_adv_renderer_priority">Высокий приоритет процесса страницы</string>
     <string name="settings_adv_renderer_priority_summary">Защищает плеер от раннего выгружения; выключи, если система убивает всё приложение целиком</string>
     <string name="settings_adv_tuning">Сеть и графика</string>
+    <string name="settings_adv_no_feed_preview">Без автопревью в ленте</string>
+    <string name="settings_adv_no_feed_preview_summary">Останавливает беззвучные видео-превью на главной, чтобы обложки грузились быстрее</string>
     <string name="settings_adv_stall_timeout">Таймаут зависания буфера</string>
     <string name="settings_adv_ambient_interval">Частота подсветки Ambient</string>
     <string name="settings_adv_actions">Обслуживание</string>

@@ -8,8 +8,14 @@ object Scripts {
     /** Tells the page whether anyone can see it: ambient glow and CSS animations pause while hidden. */
     fun visible(visible: Boolean): String =
         "window.__ytbgVisible=$visible;" +
-            "if(document.documentElement)document.documentElement.classList.toggle('ytbg-bg',${!visible});" +
+            "if(window.__ytbgBg)window.__ytbgBg(${!visible});" +
             "if(window.__ytbgSetVisible)window.__ytbgSetVisible($visible);"
+
+    /** Pauses YouTube's muted autoplay previews in the feed (they eat bandwidth meant for thumbnails). */
+    fun feedPreview(block: Boolean): String = "window.__ytbgNoFeedPreview=$block;"
+
+    /** Lightweight perf counters collected by the page script, as a single line. */
+    const val PERF = "(window.__ytbgPerf ? window.__ytbgPerf() : 'no-script')"
 
     /** Ambient glow intensity, 0..1. */
     fun ambientStrength(strength: Float): String = "window.__ytbgAmbientStrength=$strength;"
@@ -53,17 +59,68 @@ object Scripts {
   ['blur', 'pagehide'].forEach(function (n) { window.addEventListener(n, stop, true); });
 
   // Pause decorative CSS animations & transitions while screen is off / app is backgrounded.
-  function addBgStyle() {
-    if (document.getElementById('ytbg-bg-style')) return;
-    var s = document.createElement('style');
-    s.id = 'ytbg-bg-style';
-    s.textContent = '.ytbg-bg *,.ytbg-bg *::before,.ytbg-bg *::after{animation:none!important;transition:none!important}';
-    (document.head || document.documentElement).appendChild(s);
-    if (window.__ytbgVisible === false && document.documentElement) {
-      document.documentElement.classList.add('ytbg-bg');
+  // The style exists only in the background: a permanent '.x *' rule costs a selector check
+  // for every element on every style recalculation while the user scrolls.
+  var BG_CSS = '*,*::before,*::after{animation:none!important;transition:none!important}';
+  function setBg(bg) {
+    var s = document.getElementById('ytbg-bg-style');
+    if (bg) {
+      if (s || !document.documentElement) return;
+      s = document.createElement('style');
+      s.id = 'ytbg-bg-style';
+      s.textContent = BG_CSS;
+      (document.head || document.documentElement).appendChild(s);
+    } else if (s) {
+      s.remove();
     }
   }
-  if (document.documentElement) addBgStyle(); else document.addEventListener('DOMContentLoaded', addBgStyle);
+  window.__ytbgBg = setBg;
+  if (window.__ytbgVisible === false) {
+    if (document.documentElement) setBg(true);
+    else document.addEventListener('DOMContentLoaded', function () { setBg(window.__ytbgVisible === false); });
+  }
+
+  function isPlayerPage() {
+    var p = location.pathname;
+    return p.indexOf('/watch') === 0 || p.indexOf('/shorts/') === 0;
+  }
+  // A muted video on the home/search/channel page is YouTube's inline preview, not our music.
+  function isFeedPreview(v) {
+    return !!v && v.muted && !isPlayerPage() && !userMuted;
+  }
+  window.__ytbgIsPreview = function () { return isFeedPreview(getVideo()); };
+
+  // Perf counters for Settings → Crash log: thumbnail timings, protocol and main-thread lag.
+  var imgN = 0, imgSum = 0, imgMax = 0, imgSlow = 0, imgH3 = 0, lagMax = 0, lagLast = Date.now();
+  var unmuteCalls = 0, previewPauses = 0;
+  try {
+    var po = new PerformanceObserver(function (list) {
+      var es = list.getEntries();
+      for (var i = 0; i < es.length; i++) {
+        var r = es[i], n = r.name || '';
+        if (n.indexOf('ytimg.com') === -1 && n.indexOf('ggpht.com') === -1) continue;
+        var d = r.duration || 0;
+        imgN++; imgSum += d;
+        if (d > imgMax) imgMax = d;
+        if (d > 1500) imgSlow++;
+        var proto = r.nextHopProtocol || '';
+        if (proto === 'h3' || proto.indexOf('quic') !== -1) imgH3++;
+      }
+    });
+    try { po.observe({ type: 'resource', buffered: true }); } catch (e) { po.observe({ entryTypes: ['resource'] }); }
+  } catch (e) {}
+  setInterval(function () {
+    var now = Date.now(), lag = now - lagLast - 2000;
+    lagLast = now;
+    if (window.__ytbgVisible !== false && lag > lagMax) lagMax = lag;
+  }, 2000);
+  window.__ytbgPerf = function () {
+    var s = 'img n=' + imgN + ' avg=' + (imgN ? Math.round(imgSum / imgN) : 0) + 'ms max=' + Math.round(imgMax) +
+      'ms slow=' + imgSlow + ' h3=' + imgH3 + ', lag=' + lagMax + 'ms, unmute=' + unmuteCalls +
+      ', previews=' + previewPauses + ', imgErr=' + (window.__ytbgImgErr || 0);
+    lagMax = 0;
+    return s;
+  };
 
   // Cached video id parser supporting /watch?v= and /shorts/<id>.
   var lastHref = '', lastId = '';
@@ -114,6 +171,8 @@ object Scripts {
     try {
       var v = getVideo();
       if (!window.YTBG || !v) return;
+      // Feed previews must not start the player notification or grab audio focus.
+      if (isFeedPreview(v)) return;
       var s = state();
       var now = Date.now();
       var key = s[0] + '|' + s[1] + '|' + s[2] + '|' + s[5] + '|' + s[6];
@@ -163,17 +222,26 @@ object Scripts {
     return null;
   }
 
+  // Limited attempts per video: YouTube re-mutes some players, and an unlimited
+  // volumechange -> unmute -> volumechange ping-pong would peg the page's main thread.
+  var unmuteBudget = 0;
   function unmute() {
+    // Only the real watch/shorts player: feed previews are muted on purpose.
+    if (!isPlayerPage()) return;
     var v = getVideo();
     if (!v) return;
     var id = videoId();
     if (id !== lastUnmuteVid) {
       lastUnmuteVid = id;
       userMuted = false;
+      unmuteBudget = 8;
     }
     // Fast path: already audible and no explicit unmute overlay present -> avoid forced layout.
     var quickBtn = document.querySelector(UNMUTE_SEL);
     if (!v.muted && v.volume > 0 && !quickBtn) return;
+    if (unmuteBudget <= 0) return;
+    unmuteBudget--;
+    unmuteCalls++;
 
     var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
     if (player && player.classList.contains('ad-showing')) return;
@@ -207,6 +275,16 @@ object Scripts {
   ['play', 'playing', 'loadedmetadata', 'canplay']
     .forEach(function (n) { document.addEventListener(n, scheduleUnmute, true); });
   document.addEventListener('volumechange', unmute, true);
+
+  // Feed autoplay previews download video in parallel with the thumbnails: stop them.
+  if (window.__ytbgNoFeedPreview === undefined) window.__ytbgNoFeedPreview = true;
+  document.addEventListener('playing', function (e) {
+    var v = e.target;
+    if (!(v instanceof HTMLVideoElement) || !window.__ytbgNoFeedPreview) return;
+    if (!isFeedPreview(v)) return;
+    previewPauses++;
+    try { v.pause(); } catch (err) {}
+  }, true);
 
   // "Video paused. Continue watching?": keep YouTube's idle clock fresh and confirm dialog if paused.
   var CONFIRM = /^\s*(да|продолжить|продолжить просмотр|yes|continue|continue watching)\s*[.!]?\s*$/i;
@@ -504,7 +582,9 @@ object Scripts {
     canvas.style.cssText = 'display:block;width:100%;height:100%;filter:blur(24px) saturate(1.5);transform:scale(1.25)';
     box.appendChild(canvas);
     document.documentElement.appendChild(box);
-    ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // GPU canvas: the video frame is scaled to 16x9 on the GPU and only 48 pixels are read back.
+    // willReadFrequently would force a CPU canvas and copy every full video frame to RAM.
+    ctx = canvas.getContext('2d');
   }
 
   function markBoundsDirty() {
@@ -708,7 +788,9 @@ object Scripts {
     const val RECOVER_NETWORK = "if(window.__ytbgRecoverNetwork)window.__ytbgRecoverNetwork();"
 
     /** Polled from Android as a fallback for the JavaScript interface. */
-    const val STATE = "(window.__ytbgState && document.querySelector('video')) ? window.__ytbgState() : null"
+    const val STATE =
+        "(window.__ytbgState && document.querySelector('video') && !(window.__ytbgIsPreview && window.__ytbgIsPreview()))" +
+            " ? window.__ytbgState() : null"
 
     /** Lowest quality while nobody sees the video: less data and far less decoding work. */
     const val LOW_QUALITY = """

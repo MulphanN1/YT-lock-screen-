@@ -35,6 +35,13 @@
         app:iconSpaceReserved="false"
         app:title="@string/settings_adv_tuning">
 
+        <SwitchPreferenceCompat
+            app:defaultValue="true"
+            app:iconSpaceReserved="false"
+            app:key="no_feed_preview"
+            app:summary="@string/settings_adv_no_feed_preview_summary"
+            app:title="@string/settings_adv_no_feed_preview" />
+
         <ListPreference
             app:defaultValue="9000"
             app:entries="@array/stall_timeout_names"

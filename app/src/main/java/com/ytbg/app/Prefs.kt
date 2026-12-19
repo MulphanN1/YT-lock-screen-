@@ -22,6 +22,7 @@ object Prefs {
     const val KEY_RENDERER_PRIORITY = "keep_renderer_priority"
     const val KEY_STALL_TIMEOUT_MS = "stall_timeout_ms"
     const val KEY_AMBIENT_INTERVAL_MS = "ambient_interval_ms"
+    const val KEY_NO_FEED_PREVIEW = "no_feed_preview"
     private const val KEY_FORCE_CACHE_RELOAD = "force_cache_reload"
     private const val KEY_LAST_URL = "last_url"
     private const val KEY_LAST_POSITION = "last_position_ms"
@@ -68,6 +69,8 @@ object Prefs {
         prefs(context).getString(KEY_FRESH_PAGE_VIDEOS, "6")?.toIntOrNull()?.coerceAtLeast(0) ?: 6
 
     fun isRendererImportant(context: Context): Boolean = prefs(context).getBoolean(KEY_RENDERER_PRIORITY, true)
+
+    fun isNoFeedPreview(context: Context): Boolean = prefs(context).getBoolean(KEY_NO_FEED_PREVIEW, true)
 
     fun stallTimeoutMs(context: Context): Long =
         prefs(context).getString(KEY_STALL_TIMEOUT_MS, "9000")?.toLongOrNull()?.coerceIn(3000L, 30000L) ?: 9000L

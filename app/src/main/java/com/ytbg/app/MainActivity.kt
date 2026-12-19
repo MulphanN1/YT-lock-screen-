@@ -159,9 +159,15 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
     private var pageLoadStartAt = 0L
     private var lastPageLoadMs = 0L
-    private var lastImgErrors = 0
     private val adBlockedCount = java.util.concurrent.atomic.AtomicInteger(0)
     private var bgCacheTrimCount = 0
+    private var noFeedPreview = true
+
+    /** Sub-resource failures since start: tells a slow VPN/CDN apart from a slow page. */
+    private var netErrors = 0
+    private var imgNetErrors = 0
+    private var httpErrors = 0
+    private var lastNetError: String? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -261,6 +267,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         rendererImportant = Prefs.isRendererImportant(this)
         stallTimeoutMs = Prefs.stallTimeoutMs(this)
         ambientIntervalMs = Prefs.ambientIntervalMs(this)
+        noFeedPreview = Prefs.isNoFeedPreview(this)
         registerNetworkCallback()
         glowColors = IntArray(3) { ContextCompat.getColor(this, R.color.header_bg) }
         glowTint.colors = glowColors.copyOf()
@@ -353,10 +360,26 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 super.onReceivedError(view, request, error)
+                if (!request.isForMainFrame) {
+                    netErrors++
+                    val host = request.url.host.orEmpty()
+                    if (host.endsWith("ytimg.com") || host.endsWith("ggpht.com")) imgNetErrors++
+                    lastNetError = "${error.errorCode} ${error.description} @$host"
+                }
                 if (request.isForMainFrame && (isWatchUrl(request.url.toString()) || lastWatchUrl != null)) {
                     mainFrameError = true
                     if (networkRecovery) recoverOnNetworkReturn = true
                 }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                httpErrors++
+                lastNetError = "HTTP ${errorResponse.statusCode} @${request.url.host.orEmpty()}"
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
@@ -395,7 +418,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                 if (pageLoadStartAt > 0L) {
                     lastPageLoadMs = SystemClock.elapsedRealtime() - pageLoadStartAt
                     pageLoadStartAt = 0L
-                    Diagnostics.recordPerf(this@MainActivity, lastPageLoadMs, adBlockedCount.get(), lastImgErrors, bgCacheTrimCount)
+                    Diagnostics.recordPerf(this@MainActivity, perfBase())
                 }
                 url?.let {
                     if (isWatchUrl(it)) lastWatchUrl = it
@@ -406,6 +429,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     Scripts.visible(started) +
                         Scripts.ambientStrength(ambientStrength) +
                         Scripts.networkRecovery(networkRecovery) +
+                        Scripts.feedPreview(noFeedPreview) +
                         Scripts.advancedTuning(stallTimeoutMs, ambientIntervalMs),
                     null,
                 )
@@ -593,6 +617,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
         bgCacheTrim = Prefs.isBgCacheTrimEnabled(this)
         freshPageVideos = Prefs.freshPageVideos(this)
+        val newNoFeedPreview = Prefs.isNoFeedPreview(this)
+        if (newNoFeedPreview != noFeedPreview) {
+            noFeedPreview = newNoFeedPreview
+            webView.evaluateJavascript(Scripts.feedPreview(noFeedPreview), null)
+        }
         val newRendererImportant = Prefs.isRendererImportant(this)
         if (newRendererImportant != rendererImportant) {
             rendererImportant = newRendererImportant
@@ -852,11 +881,16 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         started = false
         ringAnimator?.pause()
         glowAnimator?.cancel()
-        webView.evaluateJavascript("window.__ytbgImgErr||0") { res ->
-            res?.trim()?.toIntOrNull()?.let { lastImgErrors = it }
-            if (!isDestroyed) {
-                Diagnostics.recordPerf(this, lastPageLoadMs, adBlockedCount.get(), lastImgErrors, bgCacheTrimCount)
+        // Written first, so a page that never answers is visible in the crash log too.
+        Diagnostics.recordPerf(this, "${perfBase()}, js=no reply")
+        webView.evaluateJavascript(Scripts.PERF) { res ->
+            if (isDestroyed) return@evaluateJavascript
+            val js = try {
+                JSONArray("[${res ?: "null"}]").optString(0, "null")
+            } catch (_: JSONException) {
+                res ?: "null"
             }
+            Diagnostics.recordPerf(this, "${perfBase()}, $js")
         }
         webView.evaluateJavascript(Scripts.visible(false), null)
         savePlayback(PlayerBridge.info, force = true)
@@ -883,6 +917,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         PlayerBridge.pause()
         webView.onPause()
     }
+
+    private fun perfBase(): String =
+        "load=${lastPageLoadMs}ms, prog=${progress.progress}%, adBlk=${adBlockedCount.get()}, " +
+            "trims=$bgCacheTrimCount, netErr=$netErrors (img $imgNetErrors), http=$httpErrors" +
+            (lastNetError?.let { " [last: $it]" } ?: "")
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)

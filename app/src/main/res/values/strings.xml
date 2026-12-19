@@ -32,6 +32,8 @@
     <string name="settings_adv_renderer_priority">Keep page renderer high priority</string>
     <string name="settings_adv_renderer_priority_summary">Protects the player from early kills; turn off if the whole app gets killed on low RAM</string>
     <string name="settings_adv_tuning">Network &amp; GPU</string>
+    <string name="settings_adv_no_feed_preview">No autoplay previews in feed</string>
+    <string name="settings_adv_no_feed_preview_summary">Stops muted video previews on the home page so thumbnails get the bandwidth</string>
     <string name="settings_adv_stall_timeout">Buffer stall timeout</string>
     <string name="settings_adv_ambient_interval">Ambient glow update rate</string>
     <string name="settings_adv_actions">Maintenance</string>
