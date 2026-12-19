@@ -16,6 +16,7 @@ object Diagnostics {
     private const val KEY_EVENT = "diag_event"
     private const val KEY_CRASH = "diag_crash"
     private const val KEY_SNAPSHOT = "diag_snapshot"
+    private const val KEY_PERF = "diag_perf"
     private const val MAX_EVENTS = 15
     private const val MAX_EXITS = 5
 
@@ -41,6 +42,18 @@ object Diagnostics {
             context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_SNAPSHOT, entry)
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Stores lightweight perf counters (page load latency, blocked ads, thumbnail errors, RAM trims). */
+    fun recordPerf(context: Context, loadMs: Long, adBlocked: Int, imgErrors: Int, bgTrims: Int) {
+        try {
+            val entry = "load=${loadMs}ms, adBlk=$adBlocked, imgErr=$imgErrors, trims=$bgTrims"
+            context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_PERF, entry)
                 .apply()
         } catch (_: Exception) {
         }
@@ -81,6 +94,7 @@ object Diagnostics {
         val header = "Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT}) · build ${BuildConfig.BUILD_NUMBER} · rss ${currentRssMb()}MB"
         lines.add(header)
         prefs.getString(KEY_SNAPSHOT, null)?.let { lines.add("Last state: $it") }
+        prefs.getString(KEY_PERF, null)?.let { lines.add("Perf: $it") }
         prefs.getString(KEY_CRASH, null)?.let { lines.add(context.getString(R.string.diag_crash, it)) }
         prefs.getString(KEY_EVENT, null)
             ?.lines()

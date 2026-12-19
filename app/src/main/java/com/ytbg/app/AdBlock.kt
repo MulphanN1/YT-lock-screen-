@@ -1,15 +1,25 @@
 package com.ytbg.app
 
 import android.net.Uri
+import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 
 /** Network-level blocking of ad and ad-tracking requests made by the YouTube page. */
 object AdBlock {
 
+    private val EMPTY_BYTES = ByteArray(0)
     private val EMPTY_JSON_BYTES = "{}".toByteArray(Charsets.UTF_8)
+    // Standard 43-byte 1x1 transparent GIF89a.
+    private val EMPTY_GIF_BYTES = byteArrayOf(
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00,
+        0x80.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+        0x21, 0xF9.toByte(), 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    )
 
-    private val BLOCKED_HEADERS = mapOf(
+    private val DEFAULT_BLOCKED_HEADERS = mapOf(
         "Access-Control-Allow-Origin" to "*",
         "Cache-Control" to "public, max-age=3600",
     )
@@ -56,13 +66,73 @@ object AdBlock {
         return host.regionMatches(diff, domain, 0, domain.length, ignoreCase = true)
     }
 
-    fun emptyResponse(): WebResourceResponse =
-        WebResourceResponse(
-            "application/json",
-            "utf-8",
-            200,
-            "OK",
-            BLOCKED_HEADERS,
-            ByteArrayInputStream(EMPTY_JSON_BYTES),
-        )
+    /**
+     * Returns a lightweight empty response matching the requested resource type and CORS origin
+     * so credentialed fetches, scripts and tracking pixels complete instantly without retries.
+     */
+    fun emptyResponse(request: WebResourceRequest): WebResourceResponse {
+        val headers = request.requestHeaders
+        var origin: String? = null
+        var accept: String? = null
+        if (headers != null) {
+            for ((k, v) in headers) {
+                when {
+                    k.equals("Origin", ignoreCase = true) -> origin = v
+                    k.equals("Accept", ignoreCase = true) -> accept = v
+                }
+            }
+        }
+        val validOrigin = origin?.takeIf { it.isNotBlank() && it != "null" }
+        val isPreflight = request.method.equals("OPTIONS", ignoreCase = true)
+        val respHeaders = if (validOrigin != null || isPreflight) {
+            buildMap {
+                if (validOrigin != null) {
+                    put("Access-Control-Allow-Origin", validOrigin)
+                    put("Access-Control-Allow-Credentials", "true")
+                    put("Vary", "Origin")
+                } else {
+                    put("Access-Control-Allow-Origin", "*")
+                }
+                if (isPreflight) {
+                    put("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    put("Access-Control-Allow-Headers", "*")
+                }
+                put("Cache-Control", "public, max-age=3600")
+            }
+        } else {
+            DEFAULT_BLOCKED_HEADERS
+        }
+
+        val path = request.url.path.orEmpty()
+        val mime: String
+        val body: ByteArray
+        when {
+            isPreflight -> {
+                mime = "text/plain"
+                body = EMPTY_BYTES
+            }
+            path.endsWith(".js", ignoreCase = true) -> {
+                mime = "application/javascript"
+                body = EMPTY_BYTES
+            }
+            path.endsWith(".css", ignoreCase = true) -> {
+                mime = "text/css"
+                body = EMPTY_BYTES
+            }
+            path.endsWith(".gif", ignoreCase = true) ||
+                path.endsWith(".png", ignoreCase = true) ||
+                path.endsWith(".jpg", ignoreCase = true) ||
+                path.endsWith(".jpeg", ignoreCase = true) ||
+                path.endsWith(".webp", ignoreCase = true) ||
+                (accept?.startsWith("image/", ignoreCase = true) == true) -> {
+                mime = "image/gif"
+                body = EMPTY_GIF_BYTES
+            }
+            else -> {
+                mime = "application/json"
+                body = EMPTY_JSON_BYTES
+            }
+        }
+        return WebResourceResponse(mime, "utf-8", 200, "OK", respHeaders, ByteArrayInputStream(body))
+    }
 }

@@ -228,6 +228,24 @@ object Scripts {
     }
   }, 10000);
 
+  // Retry failed YouTube thumbnails once (helps recover blank gray cards after transient network drops).
+  window.__ytbgImgErr = 0;
+  document.addEventListener('error', function (e) {
+    var img = e.target;
+    if (!(img instanceof HTMLImageElement)) return;
+    var src = img.currentSrc || img.getAttribute('src') || '';
+    if (!src || (src.indexOf('ytimg.com') === -1 && src.indexOf('ggpht.com') === -1)) return;
+    if (img.dataset.ytbgRetry === src) return;
+    window.__ytbgImgErr++;
+    img.dataset.ytbgRetry = src;
+    setTimeout(function () {
+      if (!img.isConnected || img.naturalWidth > 0) return;
+      var orig = img.getAttribute('src') || src;
+      img.removeAttribute('src');
+      img.src = orig;
+    }, 1200);
+  }, true);
+
   // SponsorBlock: Android fills __ytbgSegments with [start, end] pairs for the video.
   window.__ytbgSegments = { id: '', list: [] };
   document.addEventListener('timeupdate', function (e) {
@@ -377,17 +395,23 @@ object Scripts {
     if (o.adSlots !== undefined) delete o.adSlots;
     if (o.playerAds !== undefined) delete o.playerAds;
     if (o.adBreakHeartbeatParams !== undefined) delete o.adBreakHeartbeatParams;
-    if (o.playerResponse) prune(o.playerResponse);
+    if (o.playerResponse && typeof o.playerResponse === 'object' && !Array.isArray(o.playerResponse)) {
+      prune(o.playerResponse);
+    }
     return o;
   }
+  // O(1) property checks on parsed objects instead of triple full-string indexOf() scans on MB payloads.
   var parse = JSON.parse;
-  JSON.parse = function (text) {
+  JSON.parse = function () {
     var res = parse.apply(this, arguments);
-    if (typeof text === 'string' && text.length > 200 &&
-        (text.indexOf('adPlacements') !== -1 || text.indexOf('playerAds') !== -1 || text.indexOf('adSlots') !== -1)) {
-      return prune(res);
+    if (!res || typeof res !== 'object') return res;
+    if (Array.isArray(res)) {
+      if (res.length <= 10) {
+        for (var i = 0; i < res.length; i++) prune(res[i]);
+      }
+      return res;
     }
-    return res;
+    return prune(res);
   };
   var json = Response.prototype.json;
   Response.prototype.json = function () { return json.apply(this, arguments).then(prune); };
@@ -467,13 +491,13 @@ object Scripts {
   var box = null, ctx = null, shown = false, lastTime = -1, lastMask = '';
   var dark = false, darkCheckedAt = 0, sent = null;
   var boundsDirty = true, boundsCheckedAt = 0, lastRectValid = false;
-  var rafPending = false, interactingUntil = 0;
+  var boundsTimer = null, interactingUntil = 0;
 
   function create() {
     box = document.createElement('div');
-    box.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:0;pointer-events:none;' +
+    box.style.cssText = 'display:none;position:fixed;left:0;top:0;width:100%;height:0;pointer-events:none;' +
       'z-index:2147483000;mix-blend-mode:screen;opacity:0;transition:opacity .6s;overflow:hidden;' +
-      'contain:strict;will-change:opacity';
+      'contain:strict';
     var canvas = document.createElement('canvas');
     canvas.width = W;
     canvas.height = H;
@@ -485,12 +509,12 @@ object Scripts {
 
   function markBoundsDirty() {
     boundsDirty = true;
-    if (!shown || !window.__ytbgVisible || rafPending) return;
-    rafPending = true;
-    requestAnimationFrame(function () {
-      rafPending = false;
+    if (!shown || !window.__ytbgVisible || boundsTimer) return;
+    boundsTimer = setTimeout(function () {
+      boundsTimer = null;
+      if (!shown || !window.__ytbgVisible) return;
       updateBounds(document.querySelector('.html5-video-player video') || document.querySelector('video'));
-    });
+    }, 120);
   }
   function markInteracting() {
     interactingUntil = Date.now() + 500;
@@ -538,7 +562,13 @@ object Scripts {
   }
 
   function hide() {
-    if (shown) { box.style.opacity = '0'; shown = false; }
+    if (boundsTimer) { clearTimeout(boundsTimer); boundsTimer = null; }
+    if (box && (shown || box.style.display !== 'none')) {
+      box.style.opacity = '0';
+      box.style.display = 'none';
+      box.style.willChange = 'auto';
+      shown = false;
+    }
     lastTime = -1;
     lastRectValid = false;
     boundsDirty = true;
@@ -602,7 +632,12 @@ object Scripts {
       } catch (e) {}
     }
     var opacity = String(strength());
-    if (!shown || box.style.opacity !== opacity) { box.style.opacity = opacity; shown = true; }
+    if (!shown || box.style.display !== 'block' || box.style.opacity !== opacity) {
+      box.style.display = 'block';
+      box.style.willChange = 'opacity';
+      box.style.opacity = opacity;
+      shown = true;
+    }
   }
 
   function ambientDelay() {

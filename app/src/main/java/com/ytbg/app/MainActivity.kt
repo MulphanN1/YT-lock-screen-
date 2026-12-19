@@ -157,13 +157,23 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     @Volatile
     private var lastBridgeReportAt = 0L
 
+    private var pageLoadStartAt = 0L
+    private var lastPageLoadMs = 0L
+    private var lastImgErrors = 0
+    private val adBlockedCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private var bgCacheTrimCount = 0
+
     private val handler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
-    /** Frees Chromium's in-memory image/tile cache once the app stays backgrounded, without hurting quick app switches. */
+    /** Frees Chromium's in-memory cache only after a long stay in background and when RSS is actually high. */
     private val trimBackgroundCache = Runnable {
         if (!isDestroyed && !isFinishing && !started) {
-            webView.clearCache(false)
-            Diagnostics.recordSnapshot(this, "bg-trim", started = false, playing = PlayerBridge.info.playing)
+            val rss = Diagnostics.currentRssMb()
+            if (rss >= BG_CACHE_TRIM_MIN_RSS_MB) {
+                webView.clearCache(false)
+                bgCacheTrimCount++
+                Diagnostics.recordSnapshot(this, "bg-trim", started = false, playing = PlayerBridge.info.playing)
+            }
         }
     }
     private val pollState = object : Runnable {
@@ -330,6 +340,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 mainFrameError = false
+                pageLoadStartAt = SystemClock.elapsedRealtime()
                 url?.let {
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
@@ -381,6 +392,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
+                if (pageLoadStartAt > 0L) {
+                    lastPageLoadMs = SystemClock.elapsedRealtime() - pageLoadStartAt
+                    pageLoadStartAt = 0L
+                    Diagnostics.recordPerf(this@MainActivity, lastPageLoadMs, adBlockedCount.get(), lastImgErrors, bgCacheTrimCount)
+                }
                 url?.let {
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
@@ -396,7 +412,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                if (adBlock && AdBlock.isAd(request.url)) AdBlock.emptyResponse() else null
+                if (adBlock && AdBlock.isAd(request.url)) {
+                    adBlockedCount.incrementAndGet()
+                    AdBlock.emptyResponse(request)
+                } else {
+                    null
+                }
         }
 
         webView.webChromeClient = chromeClient
@@ -831,6 +852,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         started = false
         ringAnimator?.pause()
         glowAnimator?.cancel()
+        webView.evaluateJavascript("window.__ytbgImgErr||0") { res ->
+            res?.trim()?.toIntOrNull()?.let { lastImgErrors = it }
+            if (!isDestroyed) {
+                Diagnostics.recordPerf(this, lastPageLoadMs, adBlockedCount.get(), lastImgErrors, bgCacheTrimCount)
+            }
+        }
         webView.evaluateJavascript(Scripts.visible(false), null)
         savePlayback(PlayerBridge.info, force = true)
         ioExecutor.execute {
@@ -865,17 +892,23 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (level == TRIM_MEMORY_UI_HIDDEN) return
-        // While backgrounded, gently drop WebView's RAM cache even on TRIM_MEMORY_BACKGROUND (40)
-        // so Huawei/Honor don't SIGKILL the process for exceeding ~300MB RSS, without forcing page reloads.
-        if (!started && bgCacheTrim && level >= TRIM_MEMORY_BACKGROUND) {
+        // Never wipe RAM cache on routine TRIM_MEMORY_BACKGROUND (40), which Huawei fires on every app switch.
+        // Only trim on genuine memory pressure (>= TRIM_MEMORY_MODERATE) while in the background.
+        var cacheCleared = false
+        if (!started && bgCacheTrim && level >= TRIM_MEMORY_MODERATE) {
             webView.clearCache(false)
+            bgCacheTrimCount++
+            cacheCleared = true
         }
         Diagnostics.recordSnapshot(this, "trim($level)", started = started, playing = PlayerBridge.info.playing)
         val severe = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_MODERATE
         if (!severe) return
         savePlayback(PlayerBridge.info, force = true)
         val critical = level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE
-        if (critical) webView.clearCache(false)
+        if (critical && !cacheCleared) {
+            webView.clearCache(false)
+            bgCacheTrimCount++
+        }
         val now = critical && !started && PlayerBridge.info.playing &&
             SystemClock.elapsedRealtime() - lastFreshLoadAt > FRESH_LOAD_INTERVAL_MS && loadFresh()
         if (!now) {
@@ -1117,8 +1150,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         /** In the background the page is replaced by a fresh one after this many videos. */
         private const val FRESH_PAGE_VIDEOS = 6
 
-        /** Wait after backgrounding before clearing WebView RAM cache so quick app switches stay instant. */
-        private const val BG_CACHE_TRIM_DELAY_MS = 12_000L
+        /** Wait 5 min in background before checking RSS to trim cache, so app switching stays instant. */
+        private const val BG_CACHE_TRIM_DELAY_MS = 5 * 60_000L
+
+        /** Skip the delayed background cache trim unless RSS is actually approaching Huawei's kill threshold. */
+        private const val BG_CACHE_TRIM_MIN_RSS_MB = 260
 
         /** Repeated "memory critical" signals reload the page at most this often. */
         private const val FRESH_LOAD_INTERVAL_MS = 2 * 60_000L

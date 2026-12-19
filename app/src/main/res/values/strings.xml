@@ -27,7 +27,7 @@
     <string name="settings_advanced_summary">Memory trim, WebView cache, network timeouts, GPU tuning</string>
     <string name="settings_adv_memory">Memory &amp; stability</string>
     <string name="settings_adv_bg_cache_trim">Trim RAM cache in background</string>
-    <string name="settings_adv_bg_cache_trim_summary">Clears Chromium in-memory tile cache 12 s after leaving the app to prevent OS SIGKILL</string>
+    <string name="settings_adv_bg_cache_trim_summary">Trims RAM cache only after 5 min in background at RSS ≥ 260 MB or on moderate/critical memory pressure</string>
     <string name="settings_adv_fresh_page_videos">Background page refresh interval</string>
     <string name="settings_adv_renderer_priority">Keep page renderer high priority</string>
     <string name="settings_adv_renderer_priority_summary">Protects the player from early kills; turn off if the whole app gets killed on low RAM</string>

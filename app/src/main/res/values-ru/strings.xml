@@ -26,7 +26,7 @@
     <string name="settings_advanced_summary">Память, кэш WebView, таймауты сети, нагрузка на GPU</string>
     <string name="settings_adv_memory">Память и стабильность</string>
     <string name="settings_adv_bg_cache_trim">Чистить RAM-кэш в фоне</string>
-    <string name="settings_adv_bg_cache_trim_summary">Освобождает кэш Chromium через 12 сек в фоне, чтобы система не убивала плеер по памяти</string>
+    <string name="settings_adv_bg_cache_trim_summary">Освобождает RAM-кэш только через 5 мин в фоне при RSS ≥ 260 МБ или при сильной нехватке памяти</string>
     <string name="settings_adv_fresh_page_videos">Обновление страницы в фоне</string>
     <string name="settings_adv_renderer_priority">Высокий приоритет процесса страницы</string>
     <string name="settings_adv_renderer_priority_summary">Защищает плеер от раннего выгружения; выключи, если система убивает всё приложение целиком</string>
