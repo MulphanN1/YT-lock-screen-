@@ -62,6 +62,9 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONException
 import java.io.File
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.Listener {
@@ -78,6 +81,8 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private var started = false
     private var injectOnPageLoad = true
     private var pageScript: ScriptHandler? = null
+    @Volatile
+    private var bridgeToken: String = newBridgeToken()
 
     // Read from the WebView network thread in shouldInterceptRequest.
     @Volatile
@@ -186,9 +191,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         override fun run() {
             if (isDestroyed || isFinishing || suspended) return
             // The page reports by itself; ask only if those reports stopped arriving.
-            if (SystemClock.elapsedRealtime() - lastBridgeReportAt > BRIDGE_STALE_MS) {
+            if (isAllowedYouTubeUrl(webView.url) && SystemClock.elapsedRealtime() - lastBridgeReportAt > BRIDGE_STALE_MS) {
                 webView.evaluateJavascript(Scripts.STATE) { result ->
-                    if (!isDestroyed) parsePlaybackState(result)?.let(PlayerBridge::reportPlayback)
+                    if (!isDestroyed && isAllowedYouTubeUrl(webView.url)) {
+                        parsePlaybackState(result)?.let(PlayerBridge::reportPlayback)
+                    }
                 }
             }
             if (PlayerBridge.info.playing) savePlayback(PlayerBridge.info)
@@ -352,7 +359,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
                 }
-                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
+                if (injectOnPageLoad && isAllowedYouTubeUrl(url)) {
+                    view.evaluateJavascript(Scripts.page(adBlock, ambient, bridgeToken), null)
+                }
                 // A fresh page has lost the skip segments: load them again for the next video.
                 lastVideoId = null
                 videosSinceLoad = 0
@@ -424,15 +433,19 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
                 }
-                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
-                view.evaluateJavascript(
-                    Scripts.visible(started) +
-                        Scripts.ambientStrength(ambientStrength) +
-                        Scripts.networkRecovery(networkRecovery) +
-                        Scripts.feedPreview(noFeedPreview) +
-                        Scripts.advancedTuning(stallTimeoutMs, ambientIntervalMs),
-                    null,
-                )
+                if (isAllowedYouTubeUrl(url)) {
+                    if (injectOnPageLoad) {
+                        view.evaluateJavascript(Scripts.page(adBlock, ambient, bridgeToken), null)
+                    }
+                    view.evaluateJavascript(
+                        Scripts.visible(started) +
+                            Scripts.ambientStrength(ambientStrength) +
+                            Scripts.networkRecovery(networkRecovery) +
+                            Scripts.feedPreview(noFeedPreview) +
+                            Scripts.advancedTuning(stallTimeoutMs, ambientIntervalMs),
+                        null,
+                    )
+                }
             }
 
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
@@ -480,7 +493,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private fun installPageScript() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         pageScript?.remove()
-        pageScript = WebViewCompat.addDocumentStartJavaScript(webView, Scripts.page(adBlock, ambient), setOf("*"))
+        pageScript = WebViewCompat.addDocumentStartJavaScript(
+            webView,
+            Scripts.page(adBlock, ambient, bridgeToken),
+            YOUTUBE_SCRIPT_ORIGINS,
+        )
         injectOnPageLoad = false
     }
 
@@ -500,6 +517,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
         destroyWebView(old, parent)
         pageScript = null
+        bridgeToken = newBridgeToken()
         injectOnPageLoad = true
         suspended = false
         lowQualityActive = false
@@ -763,9 +781,12 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     }
 
     private fun urlFromIntent(intent: Intent?): String? = when (intent?.action) {
-        Intent.ACTION_VIEW -> intent.dataString
-        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
-            ?.let { Regex("https?://\\S+").find(it)?.value }
+        Intent.ACTION_VIEW -> validateYouTubeIntentUrl(intent.dataString)
+        Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
+            HTTPS_URL_REGEX.findAll(text)
+                .mapNotNull { validateYouTubeIntentUrl(it.value.trimEnd('.', ',', ';', ')', ']', '"', '\'')) }
+                .firstOrNull()
+        }
         else -> null
     }
 
@@ -867,11 +888,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     }
 
     override fun onPause() {
-        // Start the foreground service while still in the foreground if a video is playing or loading,
-        // so turning the screen off immediately never leaves playback unprotected on Android 12+.
-        if (enabled && !PlaybackService.isShowing &&
-            (PlayerBridge.info.playing || isWatchUrl(webView.url))
-        ) {
+        // Start the foreground service while still in the foreground only when actively playing,
+        // so paused /watch pages never hold an unnecessary mediaPlayback FGS on Android 14/15/16.
+        if (enabled && !isFinishing && !PlaybackService.isShowing && PlayerBridge.info.playing) {
             PlaybackService.start(this)
         }
         super.onPause()
@@ -1149,28 +1168,49 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         }
     }
 
+    private fun isValidBridgeToken(token: String?): Boolean {
+        if (token.isNullOrEmpty()) return false
+        return MessageDigest.isEqual(
+            token.toByteArray(Charsets.UTF_8),
+            bridgeToken.toByteArray(Charsets.UTF_8),
+        )
+    }
+
     private inner class JsBridge {
         @JavascriptInterface
-        fun onState(json: String) {
-            lastBridgeReportAt = SystemClock.elapsedRealtime()
-            parsePlaybackState(json)?.let(PlayerBridge::reportPlayback)
+        fun onState(token: String?, json: String) {
+            if (!isValidBridgeToken(token)) return
+            handler.post {
+                if (isDestroyed || isFinishing || !isAllowedYouTubeUrl(webView.url)) return@post
+                lastBridgeReportAt = SystemClock.elapsedRealtime()
+                parsePlaybackState(json)?.let(PlayerBridge::reportPlayback)
+            }
         }
 
         /** "#rrggbb,#rrggbb,#rrggbb": left, middle and right of the top of the video; "" for no glow. */
         @JavascriptInterface
-        fun onAmbient(colors: String) {
+        fun onAmbient(token: String?, colors: String) {
+            if (!isValidBridgeToken(token)) return
             val parsed = try {
                 colors.split(',').map { Color.parseColor(it.trim()) }.takeIf { it.size == 3 }?.toIntArray()
             } catch (e: IllegalArgumentException) {
                 null
             }
-            handler.post { if (!isDestroyed && !isFinishing) setHeaderGlow(parsed) }
+            handler.post {
+                if (!isDestroyed && !isFinishing && isAllowedYouTubeUrl(webView.url)) setHeaderGlow(parsed)
+            }
         }
 
         /** Called by the JS Network Watchdog when buffer nudging failed and a fresh load is needed. */
         @JavascriptInterface
-        fun onPlaybackStalled(reason: String) {
-            handler.post { handlePlaybackStalled(reason) }
+        fun onPlaybackStalled(token: String?, reason: String) {
+            if (!isValidBridgeToken(token)) return
+            val safeReason = reason.take(32)
+            handler.post {
+                if (!isDestroyed && !isFinishing && isAllowedYouTubeUrl(webView.url)) {
+                    handlePlaybackStalled(safeReason)
+                }
+            }
         }
     }
 
@@ -1230,7 +1270,51 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
             )
         }
 
+        private val HTTPS_URL_REGEX = Regex("https://\\S+")
         private val GOOGLE_COUNTRY_HOST = Regex("(.+\\.)?google(\\.com?)?\\.[a-z]{2,3}")
+
+        private val YOUTUBE_HOSTS = setOf(
+            "youtube.com",
+            "youtu.be",
+            "youtube-nocookie.com",
+        )
+
+        private val YOUTUBE_SCRIPT_ORIGINS = setOf(
+            "https://youtube.com",
+            "https://*.youtube.com",
+            "https://youtu.be",
+            "https://*.youtu.be",
+            "https://*.youtube-nocookie.com",
+        )
+
+        private fun newBridgeToken(): String {
+            val bytes = ByteArray(16)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(Locale.ROOT, it) }
+        }
+
+        private fun isAllowedYouTubeUri(uri: Uri?): Boolean {
+            if (uri == null) return false
+            if (!uri.scheme.equals("https", ignoreCase = true)) return false
+            if (!uri.encodedUserInfo.isNullOrEmpty()) return false
+            if (uri.port != -1 && uri.port != 443) return false
+            val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+            return YOUTUBE_HOSTS.any { host == it || host.endsWith(".$it") }
+        }
+
+        private fun validateYouTubeIntentUrl(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val trimmed = raw.trim()
+            if ('\\' in trimmed) return null
+            val uri = try {
+                Uri.parse(trimmed)
+            } catch (_: Exception) {
+                return null
+            }
+            return if (isAllowedYouTubeUri(uri)) uri.toString() else null
+        }
+
+        private fun isAllowedYouTubeUrl(raw: String?): Boolean = validateYouTubeIntentUrl(raw) != null
 
         private val INTERNAL_HOSTS = listOf(
             "youtube.com",

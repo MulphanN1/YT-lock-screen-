@@ -161,7 +161,15 @@ object Diagnostics {
         ApplicationExitInfo.REASON_USER_STOPPED -> context.getString(R.string.exit_user_stopped)
         ApplicationExitInfo.REASON_DEPENDENCY_DIED -> context.getString(R.string.exit_dependency_died)
         ApplicationExitInfo.REASON_OTHER -> context.getString(R.string.exit_other)
-        else -> context.getString(R.string.exit_code, reason)
+        else -> when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                reason == ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE ->
+                context.getString(R.string.exit_package_state_change)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                reason == ApplicationExitInfo.REASON_PACKAGE_UPDATED ->
+                context.getString(R.string.exit_package_updated)
+            else -> context.getString(R.string.exit_code, reason)
+        }
     }
 
     private fun time(millis: Long): String =

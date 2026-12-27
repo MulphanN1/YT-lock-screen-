@@ -70,6 +70,16 @@ object PlayerBridge {
     var lastPauseByPage = false
         private set
 
+    /** [SystemClock.elapsedRealtime] of the latest playback report from the page. */
+    @Volatile
+    var lastHeartbeatAt = 0L
+        private set
+
+    /** [SystemClock.elapsedRealtime] when playback last started, changed tracks, or moved position. */
+    @Volatile
+    var lastProgressAt = 0L
+        private set
+
     @Volatile
     private var lastCommandAt = 0L
 
@@ -93,9 +103,14 @@ object PlayerBridge {
     /** Called from the JavaScript bridge thread. */
     fun reportPlayback(newInfo: PlaybackInfo) {
         main.post {
+            val now = SystemClock.elapsedRealtime()
+            lastHeartbeatAt = now
+            if (newInfo.playing && (!info.playing || newInfo.videoId != info.videoId || newInfo.positionMs != info.positionMs)) {
+                lastProgressAt = now
+            }
             if (newInfo.sameTrackAndState(info)) return@post
             if (info.playing && !newInfo.playing) {
-                lastPauseByPage = SystemClock.elapsedRealtime() - lastCommandAt >= COMMAND_WINDOW_MS
+                lastPauseByPage = now - lastCommandAt >= COMMAND_WINDOW_MS
             }
             info = newInfo
             listeners.toList().forEach { it.onPlaybackChanged(newInfo) }

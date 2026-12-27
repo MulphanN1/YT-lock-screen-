@@ -41,14 +41,6 @@ android {
     }
 
     signingConfigs {
-        // Fixed debug key, committed on purpose: every CI build gets the same
-        // signature, so a new APK installs over the old one without uninstalling.
-        getByName("debug") {
-            storeFile = file("debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
-        }
         if (hasReleaseKey) {
             create("release") {
                 storeFile = rootProject.file(releaseKey.getValue("storeFile"))
@@ -67,8 +59,9 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            // Without a release key the APK is still installable, just signed with the public debug key.
-            signingConfig = signingConfigs.getByName(if (hasReleaseKey) "release" else "debug")
+            if (hasReleaseKey) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

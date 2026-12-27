@@ -133,5 +133,7 @@
     <string name="exit_user_stopped">stopped by the user (OS user)</string>
     <string name="exit_dependency_died">a dependency died</string>
     <string name="exit_other">other reason (system)</string>
+    <string name="exit_package_state_change">app state changed</string>
+    <string name="exit_package_updated">app updated</string>
     <string name="exit_code">code %1$d</string>
 </resources>

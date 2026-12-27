@@ -2,8 +2,13 @@ package com.ytbg.app
 
 object Scripts {
 
-    fun page(adBlock: Boolean, ambient: Boolean): String =
-        PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
+    private val BRIDGE_TOKEN_REGEX = Regex("^[0-9a-f]{32}$")
+
+    fun page(adBlock: Boolean, ambient: Boolean, bridgeToken: String): String {
+        val safeToken = bridgeToken.takeIf { BRIDGE_TOKEN_REGEX.matches(it) } ?: ""
+        val body = PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
+        return "(function(__ytbgTok){try{if(window.top!==window||!__ytbgTok)return;}catch(e){return;}$body})('$safeToken');"
+    }
 
     /** Tells the page whether anyone can see it: ambient glow and CSS animations pause while hidden. */
     fun visible(visible: Boolean): String =
@@ -179,7 +184,7 @@ object Scripts {
       if (!force && key === lastReportKey && !s[0] && now - lastReportAt < 10000) return;
       lastReportKey = key;
       lastReportAt = now;
-      window.YTBG.onState(JSON.stringify(s));
+      window.YTBG.onState(__ytbgTok, JSON.stringify(s));
     } catch (e) {}
   }
   function reportEvent() { report(true); }
@@ -352,7 +357,7 @@ object Scripts {
   }
   function notifyStalled(reason) {
     try {
-      if (window.YTBG && window.YTBG.onPlaybackStalled) window.YTBG.onPlaybackStalled(reason || 'stalled');
+      if (window.YTBG && window.YTBG.onPlaybackStalled) window.YTBG.onPlaybackStalled(__ytbgTok, reason || 'stalled');
     } catch (e) {}
   }
   function nudgeVideo(v) {
@@ -638,7 +643,7 @@ object Scripts {
         text += (i ? ',' : '') + '#' + hex(rgb[i]) + hex(rgb[i + 1]) + hex(rgb[i + 2]);
       }
     }
-    try { if (window.YTBG) window.YTBG.onAmbient(text); } catch (e) {}
+    try { if (window.YTBG) window.YTBG.onAmbient(__ytbgTok, text); } catch (e) {}
   }
 
   function hide() {

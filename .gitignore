@@ -8,3 +8,23 @@ captures/
 .kotlin/
 keystore.properties
 *.jks
+
+# Keystores, signing material, and secrets
+*.keystore
+app/debug.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.idsig
+signing.properties
+.env
+.env.*
+!.env.example
+
+# Built Android artifacts and debug dumps
+*.apk
+*.aab
+app/release/
+*.log
+*.hprof

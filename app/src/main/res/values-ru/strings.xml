@@ -131,5 +131,7 @@
     <string name="exit_user_stopped">остановлено пользователем (пользователь ОС)</string>
     <string name="exit_dependency_died">умерла зависимость</string>
     <string name="exit_other">другая причина (система)</string>
+    <string name="exit_package_state_change">состояние приложения изменилось</string>
+    <string name="exit_package_updated">приложение обновлено</string>
     <string name="exit_code">код %1$d</string>
 </resources>

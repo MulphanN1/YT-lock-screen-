@@ -13,15 +13,20 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -36,6 +41,7 @@ object AppUpdater {
     private const val RELEASES_API = "https://api.github.com/repos/MulphanN1/YT-lock-screen-/releases/latest"
     private const val FALLBACK_APK_URL = "https://github.com/MulphanN1/YT-lock-screen-/releases/latest/download/YT-Fon.apk"
     private const val APK_ASSET_NAME = "YT-Fon.apk"
+    private const val SHA256SUMS_ASSET_NAME = "SHA256SUMS.txt"
     private const val UPDATES_DIR = "updates"
 
     private const val CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000L
@@ -43,9 +49,18 @@ object AppUpdater {
     private const val DOWNLOAD_TIMEOUT_MS = 15_000
     private const val MAX_REDIRECTS = 5
     private const val MIN_APK_BYTES = 100_000L
+    private const val MAX_CHECKSUM_BYTES = 16_384
     private const val BYTES_PER_MB = 1024.0 * 1024.0
 
     private val BUILD_TAG_REGEX = Regex("build-(\\d+)")
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+    private val ALLOWED_UPDATE_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    )
 
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -58,6 +73,7 @@ object AppUpdater {
         val notes: String?,
         val apkUrl: String,
         val sizeBytes: Long,
+        val sha256SumsUrl: String? = null,
     )
 
     sealed class CheckResult {
@@ -180,7 +196,7 @@ object AppUpdater {
         }
 
         val cancelled = AtomicBoolean(false)
-        val dialog = MaterialAlertDialogBuilder(activity)
+        val dialog: AlertDialog = MaterialAlertDialogBuilder(activity)
             .setTitle(R.string.update_downloading_title)
             .setView(container)
             .setCancelable(false)
@@ -189,25 +205,37 @@ object AppUpdater {
             }
             .show()
 
+        val activityRef = WeakReference(activity)
+        val dialogRef = WeakReference(dialog)
+        val statusRef = WeakReference(statusView)
+        val progressRef = WeakReference(progressBar)
         val app = activity.applicationContext
         executor.execute {
             val file = try {
                 downloadApk(app, release, cancelled) { downloaded, total ->
                     main.post {
-                        if (!dialog.isShowing || cancelled.get()) return@post
+                        val act = activityRef.get()
+                        val dlg = dialogRef.get()
+                        val status = statusRef.get()
+                        val bar = progressRef.get()
+                        if (act == null || act.isFinishing || act.isDestroyed ||
+                            dlg == null || !dlg.isShowing || cancelled.get()
+                        ) {
+                            return@post
+                        }
                         val downloadedMb = downloaded / BYTES_PER_MB
                         if (total > 0L) {
                             val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
-                            progressBar.isIndeterminate = false
-                            progressBar.progress = pct
-                            statusView.text = activity.getString(
+                            bar?.isIndeterminate = false
+                            bar?.progress = pct
+                            status?.text = act.getString(
                                 R.string.update_downloading_progress,
                                 pct,
                                 downloadedMb,
                                 total / BYTES_PER_MB,
                             )
                         } else {
-                            statusView.text = activity.getString(R.string.update_downloading_bytes, downloadedMb)
+                            status?.text = act.getString(R.string.update_downloading_bytes, downloadedMb)
                         }
                     }
                 }
@@ -216,12 +244,14 @@ object AppUpdater {
             }
 
             main.post {
-                if (dialog.isShowing) dialog.dismiss()
-                if (cancelled.get() || activity.isDestroyed || activity.isFinishing) return@post
+                val act = activityRef.get()
+                val dlg = dialogRef.get()
+                safeDismiss(act, dlg)
+                if (cancelled.get() || act == null || act.isDestroyed || act.isFinishing) return@post
                 if (file == null) {
-                    Toast.makeText(activity, R.string.update_download_failed, Toast.LENGTH_LONG).show()
+                    Toast.makeText(act, R.string.update_download_failed, Toast.LENGTH_LONG).show()
                 } else {
-                    installApk(activity, file, onNeedInstallPermission)
+                    installApk(act, file, onNeedInstallPermission)
                 }
             }
         }
@@ -274,12 +304,11 @@ object AppUpdater {
     private fun fetchLatestRelease(): Release? {
         var connection: HttpURLConnection? = null
         return try {
-            connection = (URL(RELEASES_API).openConnection() as HttpURLConnection).apply {
-                connectTimeout = API_TIMEOUT_MS
-                readTimeout = API_TIMEOUT_MS
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "YT-Fon/${BuildConfig.VERSION_NAME}")
-            }
+            connection = openWithRedirects(
+                RELEASES_API,
+                timeoutMs = API_TIMEOUT_MS,
+                accept = "application/vnd.github+json",
+            ) ?: return null
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
             val json = JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
             if (json.optBoolean("draft") || json.optBoolean("prerelease")) return null
@@ -290,18 +319,29 @@ object AppUpdater {
 
             var apkUrl = FALLBACK_APK_URL
             var sizeBytes = 0L
+            var sha256SumsUrl: String? = null
             val assets = json.optJSONArray("assets")
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val asset = assets.getJSONObject(i)
-                    if (asset.optString("name") == APK_ASSET_NAME) {
-                        apkUrl = asset.optString("browser_download_url").ifBlank { FALLBACK_APK_URL }
-                        sizeBytes = asset.optLong("size", 0L)
-                        break
+                    when (asset.optString("name")) {
+                        APK_ASSET_NAME -> {
+                            val candidate = asset.optString("browser_download_url").ifBlank { FALLBACK_APK_URL }
+                            if (!isAllowedUpdateUrlString(candidate)) return null
+                            apkUrl = candidate
+                            sizeBytes = asset.optLong("size", 0L)
+                        }
+                        SHA256SUMS_ASSET_NAME -> {
+                            val candidate = asset.optString("browser_download_url").ifBlank { null }
+                            if (candidate != null) {
+                                if (!isAllowedUpdateUrlString(candidate)) return null
+                                sha256SumsUrl = candidate
+                            }
+                        }
                     }
                 }
             }
-            Release(buildNumber, tag, title, notes, apkUrl, sizeBytes)
+            Release(buildNumber, tag, title, notes, apkUrl, sizeBytes, sha256SumsUrl)
         } catch (e: Exception) {
             null
         } finally {
@@ -319,6 +359,14 @@ object AppUpdater {
         val target = File(dir, "YT-Fon-build-${release.buildNumber}.apk")
         val temp = File(dir, "YT-Fon-build-${release.buildNumber}.apk.tmp")
         temp.delete()
+
+        // Fail closed when the release publishes SHA256SUMS.txt.
+        val expectedSha256 = if (release.sha256SumsUrl != null) {
+            if (cancelled.get()) return null
+            fetchExpectedSha256(release.sha256SumsUrl, APK_ASSET_NAME) ?: return null
+        } else {
+            null
+        }
 
         var connection: HttpURLConnection? = null
         return try {
@@ -348,6 +396,10 @@ object AppUpdater {
                 temp.delete()
                 return null
             }
+            if (expectedSha256 != null && !verifySha256(temp, expectedSha256)) {
+                temp.delete()
+                return null
+            }
             target.delete()
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
@@ -362,26 +414,129 @@ object AppUpdater {
         }
     }
 
-    private fun openWithRedirects(startUrl: String): HttpURLConnection? {
-        var current = URL(startUrl)
-        repeat(MAX_REDIRECTS + 1) {
+    private fun safeDismiss(activity: AppCompatActivity?, dialog: AlertDialog?) {
+        if (activity == null || activity.isFinishing || activity.isDestroyed || dialog == null) return
+        try {
+            if (dialog.isShowing) dialog.dismiss()
+        } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    private fun isAllowedUpdateUrlString(raw: String): Boolean {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || '\\' in trimmed) return false
+        val parsed = try {
+            URL(trimmed)
+        } catch (_: Exception) {
+            return false
+        }
+        return isAllowedUpdateUrl(parsed)
+    }
+
+    private fun isAllowedUpdateUrl(url: URL): Boolean {
+        if (!url.protocol.equals("https", ignoreCase = true)) return false
+        if (!url.userInfo.isNullOrEmpty()) return false
+        if (url.port != -1 && url.port != 443) return false
+        val host = url.host.lowercase(Locale.ROOT)
+        return host in ALLOWED_UPDATE_HOSTS
+    }
+
+    private fun openWithRedirects(
+        startUrl: String,
+        timeoutMs: Int = DOWNLOAD_TIMEOUT_MS,
+        accept: String? = null,
+    ): HttpURLConnection? {
+        if (!isAllowedUpdateUrlString(startUrl)) return null
+        var current = URL(startUrl.trim())
+        for (attempt in 0..MAX_REDIRECTS) {
+            if (!isAllowedUpdateUrl(current)) return null
             val connection = (current.openConnection() as HttpURLConnection).apply {
-                connectTimeout = DOWNLOAD_TIMEOUT_MS
-                readTimeout = DOWNLOAD_TIMEOUT_MS
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "YT-Fon/${BuildConfig.VERSION_NAME}")
+                if (accept != null) setRequestProperty("Accept", accept)
             }
             val code = connection.responseCode
             if (code in setOf(301, 302, 303, 307, 308)) {
                 val location = connection.getHeaderField("Location")
                 connection.disconnect()
-                if (location.isNullOrBlank()) return null
-                current = URL(current, location)
+                if (attempt == MAX_REDIRECTS || location.isNullOrBlank() || '\\' in location) return null
+                val next = try {
+                    URL(current, location.trim())
+                } catch (_: Exception) {
+                    return null
+                }
+                if (!isAllowedUpdateUrl(next)) return null
+                current = next
             } else {
                 return connection
             }
         }
         return null
+    }
+
+    private fun fetchExpectedSha256(sumsUrl: String, assetName: String): String? {
+        var connection: HttpURLConnection? = null
+        return try {
+            connection = openWithRedirects(sumsUrl, timeoutMs = API_TIMEOUT_MS) ?: return null
+            if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(1024)
+            var total = 0
+            connection.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read == -1) break
+                    total += read
+                    if (total > MAX_CHECKSUM_BYTES) return null
+                    out.write(buf, 0, read)
+                }
+            }
+            parseSha256ForAsset(out.toString(Charsets.UTF_8.name()), assetName)
+        } catch (_: Exception) {
+            null
+        } finally {
+            connection?.disconnect()
+        }
+    }
+
+    private fun parseSha256ForAsset(sumsText: String, assetName: String): String? {
+        var matched: String? = null
+        for (line in sumsText.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val parts = trimmed.split(Regex("\\s+"), limit = 2)
+            if (parts.size != 2) continue
+            val hash = parts[0].lowercase(Locale.ROOT)
+            if (!SHA256_HEX_REGEX.matches(hash)) continue
+            val fileToken = parts[1].removePrefix("*").removePrefix("./").trim()
+            if (fileToken == assetName || fileToken.substringAfterLast('/') == assetName) {
+                if (matched != null && matched != hash) return null
+                matched = hash
+            }
+        }
+        return matched
+    }
+
+    private fun sha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(Locale.ROOT, it) }
+    }
+
+    private fun verifySha256(file: File, expectedHex: String): Boolean {
+        if (!file.exists() || !SHA256_HEX_REGEX.matches(expectedHex)) return false
+        val actual = sha256Hex(file).toByteArray(Charsets.US_ASCII)
+        val expected = expectedHex.lowercase(Locale.ROOT).toByteArray(Charsets.US_ASCII)
+        return MessageDigest.isEqual(actual, expected)
     }
 
     private fun isValidApk(file: File): Boolean {

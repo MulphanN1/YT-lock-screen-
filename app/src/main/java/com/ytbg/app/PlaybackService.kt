@@ -47,6 +47,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -78,11 +79,30 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         }
     }
 
-    /** Keeps CPU and Wi-Fi awake across track changes, buffering and fresh page loads. */
-    private val releaseLocks = Runnable {
-        if (!PlayerBridge.info.playing) {
-            wakeLock?.takeIf { it.isHeld }?.release()
-            wifiLock?.takeIf { it.isHeld }?.release()
+    /** Tracks when the current WakeLock/WifiLock session started and for which video. */
+    private var lockSessionStartedAt = 0L
+    private var lastLockedVideoId: String? = null
+
+    /** Releases CPU/Wi-Fi locks if playback stops advancing or hits the max continuous cap. */
+    private val lockWatchdog = object : Runnable {
+        override fun run() {
+            if (!PlayerBridge.info.playing || !isShowing) {
+                releaseAllLocks()
+                return
+            }
+            val now = SystemClock.elapsedRealtime()
+            val lastActive = maxOf(PlayerBridge.lastProgressAt, lockSessionStartedAt)
+            val sessionElapsed = now - lockSessionStartedAt
+            val idleElapsed = now - lastActive
+            if (sessionElapsed >= WAKE_LOCK_TIMEOUT_MS || idleElapsed >= LOCK_STALE_TIMEOUT_MS) {
+                releaseAllLocks()
+                return
+            }
+            val nextCheck = minOf(
+                LOCK_STALE_TIMEOUT_MS - idleElapsed,
+                WAKE_LOCK_TIMEOUT_MS - sessionElapsed,
+            ).coerceAtLeast(1_000L)
+            main.postDelayed(this, nextCheck)
         }
     }
 
@@ -171,15 +191,15 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "ytbg:playback").apply {
             setReferenceCounted(false)
         }
-        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
+        // API 34+ treats WIFI_MODE_FULL_HIGH_PERF as a no-op; avoid high-power WIFI_MODE_FULL_LOW_LATENCY.
+        wifiLock = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "ytbg:playback")
+                ?.apply { setReferenceCounted(false) }
+        } else {
+            null
         }
-        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
-            ?.createWifiLock(wifiMode, "ytbg:playback")
-            ?.apply { setReferenceCounted(false) }
 
         ContextCompat.registerReceiver(
             this,
@@ -221,6 +241,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         // Every start must promote the service to foreground, even if it is already running.
         render(PlayerBridge.info)
         if (!promoteForeground(PlayerBridge.info)) {
+            releaseAllLocks()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -244,9 +265,11 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
             )
             isShowing = true
             lastNotificationKey = notificationKey(info)
+            updateLocks(info)
             true
         } catch (e: Exception) {
             isShowing = false
+            releaseAllLocks()
             Diagnostics.note(this, getString(R.string.diag_fgs_blocked))
             false
         }
@@ -261,8 +284,12 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         if (key == lastNotificationKey) return
         val notifications = NotificationManagerCompat.from(this)
         if (notifications.areNotificationsEnabled()) {
-            lastNotificationKey = key
-            notifications.notify(NOTIFICATION_ID, buildNotification(info))
+            try {
+                notifications.notify(NOTIFICATION_ID, buildNotification(info))
+                lastNotificationKey = key
+            } catch (_: SecurityException) {
+            } catch (_: RuntimeException) {
+            }
         }
     }
 
@@ -286,8 +313,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         abandonAudioFocus()
         session.isActive = false
         session.release()
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
+        releaseAllLocks()
         super.onDestroy()
     }
 
@@ -301,16 +327,14 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     private fun hide() {
         isShowing = false
         lastNotificationKey = null
-        main.removeCallbacks(releaseLocks)
-        wakeLock?.takeIf { it.isHeld }?.release()
-        wifiLock?.takeIf { it.isHeld }?.release()
+        releaseAllLocks()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun render(info: PlaybackInfo) {
         latestVideoId = info.videoId
-        updateLocks(info.playing)
+        updateLocks(info)
         updateAudioFocus(info)
         loadTrack(info.videoId)
         loadArtwork(info)
@@ -363,16 +387,40 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
             }
             .build()
 
-    private fun updateLocks(playing: Boolean) {
-        main.removeCallbacks(releaseLocks)
-        if (playing) {
-            wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
-            wifiLock?.takeIf { !it.isHeld }?.acquire()
-        } else if (isShowing) {
-            main.postDelayed(releaseLocks, LOCK_RELEASE_DELAY_MS)
-        } else {
+    private fun releaseAllLocks() {
+        main.removeCallbacks(lockWatchdog)
+        lastLockedVideoId = null
+        lockSessionStartedAt = 0L
+        try {
             wakeLock?.takeIf { it.isHeld }?.release()
+        } catch (_: RuntimeException) {
+        }
+        try {
             wifiLock?.takeIf { it.isHeld }?.release()
+        } catch (_: RuntimeException) {
+        }
+    }
+
+    private fun updateLocks(info: PlaybackInfo) {
+        if (!info.playing || !isShowing) {
+            releaseAllLocks()
+            return
+        }
+        val locksHeld = wakeLock?.isHeld == true
+        val trackChanged = info.videoId != null && info.videoId != lastLockedVideoId
+        if (!locksHeld || trackChanged) {
+            lockSessionStartedAt = SystemClock.elapsedRealtime()
+            lastLockedVideoId = info.videoId
+            try {
+                wakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+            } catch (_: RuntimeException) {
+            }
+            try {
+                wifiLock?.takeIf { !it.isHeld }?.acquire()
+            } catch (_: RuntimeException) {
+            }
+            main.removeCallbacks(lockWatchdog)
+            main.postDelayed(lockWatchdog, LOCK_STALE_TIMEOUT_MS)
         }
     }
 
@@ -446,7 +494,7 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
     /** Fetches the real title and channel once per video: the page title is just "YouTube". */
     private fun loadTrack(videoId: String?) {
-        if (videoId == null || tracks.get(videoId) != null || videoId == loadingTrack) return
+        if (videoId == null || !SponsorBlock.VIDEO_ID.matches(videoId) || tracks.get(videoId) != null || videoId == loadingTrack) return
         loadingTrack = videoId
         submitWork {
             if (latestVideoId != videoId) {
@@ -491,7 +539,9 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
     /** Downloads the cover once per video (off-main-thread scaling & rounding) and caches recent ones. */
     private fun loadArtwork(info: PlaybackInfo) {
-        val key = info.videoId ?: info.artworkUrl
+        val validVideoId = info.videoId?.takeIf { SponsorBlock.VIDEO_ID.matches(it) }
+        val safeArtworkUrl = info.artworkUrl?.takeIf { isAllowedArtworkUrl(it) }
+        val key = validVideoId ?: safeArtworkUrl
         if (key == artworkKey) return
         artworkKey = key
         artwork = null
@@ -508,12 +558,13 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
 
         // hqdefault is 480x360 (matches MAX_ARTWORK_WIDTH directly) and always exists, avoiding
         // 404 round-trips and 3.7MB decodes of maxresdefault.jpg.
-        val candidates = info.videoId?.let { id ->
+        val candidates = validVideoId?.let { id ->
             listOf(
                 "https://i.ytimg.com/vi/$id/hqdefault.jpg",
                 "https://i.ytimg.com/vi/$id/mqdefault.jpg",
             )
-        } ?: listOfNotNull(info.artworkUrl)
+        } ?: listOfNotNull(safeArtworkUrl)
+        if (candidates.isEmpty()) return
 
         submitWork {
             if (artworkKey != key) return@submitWork
@@ -534,11 +585,13 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
     }
 
     private fun download(url: String): Bitmap? {
+        if (!isAllowedArtworkUrl(url)) return null
         var connection: HttpURLConnection? = null
         return try {
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = NETWORK_TIMEOUT_MS
                 readTimeout = NETWORK_TIMEOUT_MS
+                instanceFollowRedirects = false
             }
             if (connection.responseCode != HttpURLConnection.HTTP_OK) return null
             connection.inputStream.use { BitmapFactory.decodeStream(it) }?.let { prepareArtwork(it) }
@@ -746,8 +799,8 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         private const val CHANNEL_ID = "player"
         private const val NOTIFICATION_ID = 1
         private const val BROWSER_ROOT = "root"
-        private const val WAKE_LOCK_TIMEOUT_MS = 12 * 60 * 60 * 1000L
-        private const val LOCK_RELEASE_DELAY_MS = 60_000L
+        private const val WAKE_LOCK_TIMEOUT_MS = 2 * 60 * 60 * 1000L
+        private const val LOCK_STALE_TIMEOUT_MS = 5 * 60 * 1000L
         private const val MAX_CACHED_TRACKS = 200
         private const val MAX_CACHED_ARTWORK = 8
         private const val FOCUS_GUARD_MS = 2000L
@@ -756,6 +809,22 @@ class PlaybackService : MediaBrowserServiceCompat(), PlayerBridge.Listener {
         private const val SMALL_ARTWORK_WIDTH = 192
         private const val BIG_ARTWORK_WIDTH = 400
         private const val BUTTON_COLOR_LIGHT = 0xFF1F1F1F.toInt()
+        private val ARTWORK_HOSTS = setOf("ytimg.com", "ggpht.com", "googleusercontent.com")
+
+        private fun isAllowedArtworkUrl(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || '\\' in trimmed) return false
+            val parsed = try {
+                URL(trimmed)
+            } catch (_: Exception) {
+                return false
+            }
+            if (!parsed.protocol.equals("https", ignoreCase = true)) return false
+            if (!parsed.userInfo.isNullOrEmpty()) return false
+            if (parsed.port != -1 && parsed.port != 443) return false
+            val host = parsed.host.lowercase(Locale.ROOT)
+            return ARTWORK_HOSTS.any { host == it || host.endsWith(".$it") }
+        }
 
         /** Huawei and Honor need the custom player layouts, see [buildPlayerLayoutNotification]. */
         private val usePlayerLayout = Build.MANUFACTURER.lowercase() in setOf("huawei", "honor")
