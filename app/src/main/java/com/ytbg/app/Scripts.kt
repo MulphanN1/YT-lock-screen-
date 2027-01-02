@@ -2,8 +2,8 @@ package com.ytbg.app
 
 object Scripts {
 
-    fun page(adBlock: Boolean, ambient: Boolean): String =
-        PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
+    fun page(adBlock: Boolean, ambient: Boolean, noFeedPreview: Boolean = true): String =
+        feedPreview(noFeedPreview) + PAGE + (if (adBlock) AD_BLOCK else "") + (if (ambient) AMBIENT else "")
 
     /** Tells the page whether anyone can see it: ambient glow and CSS animations pause while hidden. */
     fun visible(visible: Boolean): String =
@@ -63,6 +63,8 @@ object Scripts {
   // for every element on every style recalculation while the user scrolls.
   var BG_CSS = '*,*::before,*::after{animation:none!important;transition:none!important}';
   function setBg(bg) {
+    if (!bg) { lagLast = Date.now(); lagVisible = true; }
+    else lagVisible = false;
     var s = document.getElementById('ytbg-bg-style');
     if (bg) {
       if (s || !document.documentElement) return;
@@ -82,7 +84,8 @@ object Scripts {
 
   function isPlayerPage() {
     var p = location.pathname;
-    return p.indexOf('/watch') === 0 || p.indexOf('/shorts/') === 0;
+    return p.indexOf('/watch') === 0 || p.indexOf('/shorts/') === 0 ||
+      p.indexOf('/live/') === 0 || p.indexOf('/embed/') === 0;
   }
   // A muted video on the home/search/channel page is YouTube's inline preview, not our music.
   function isFeedPreview(v) {
@@ -92,7 +95,9 @@ object Scripts {
 
   // Perf counters for Settings → Crash log: thumbnail timings, protocol and main-thread lag.
   var imgN = 0, imgSum = 0, imgMax = 0, imgSlow = 0, imgH3 = 0, lagMax = 0, lagLast = Date.now();
+  var lagVisible = window.__ytbgVisible !== false;
   var unmuteCalls = 0, previewPauses = 0;
+  window.__ytbgResetLag = function () { lagLast = Date.now(); lagVisible = true; };
   try {
     var po = new PerformanceObserver(function (list) {
       var es = list.getEntries();
@@ -110,9 +115,11 @@ object Scripts {
     try { po.observe({ type: 'resource', buffered: true }); } catch (e) { po.observe({ entryTypes: ['resource'] }); }
   } catch (e) {}
   setInterval(function () {
-    var now = Date.now(), lag = now - lagLast - 2000;
+    var now = Date.now(), visible = window.__ytbgVisible !== false;
+    var lag = now - lagLast - 2000;
     lagLast = now;
-    if (window.__ytbgVisible !== false && lag > lagMax) lagMax = lag;
+    if (!visible || !lagVisible) { lagVisible = visible; return; }
+    if (lag > lagMax && lag <= 5000) lagMax = lag;
   }, 2000);
   window.__ytbgPerf = function () {
     var s = 'img n=' + imgN + ' avg=' + (imgN ? Math.round(imgSum / imgN) : 0) + 'ms max=' + Math.round(imgMax) +
@@ -122,7 +129,7 @@ object Scripts {
     return s;
   };
 
-  // Cached video id parser supporting /watch?v= and /shorts/<id>.
+  // Cached video id parser supporting /watch?v=, /shorts/<id>, /live/<id>, and /embed/<id>.
   var lastHref = '', lastId = '';
   function videoId() {
     var href = location.href;
@@ -130,7 +137,7 @@ object Scripts {
     lastHref = href;
     var id = new URLSearchParams(location.search).get('v');
     if (!id) {
-      var m = location.pathname.match(/^\/shorts\/([A-Za-z0-9_-]{11})/);
+      var m = location.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})/);
       if (m) id = m[1];
     }
     lastId = id || '';
@@ -194,14 +201,27 @@ object Scripts {
   var UNMUTE_SEL = '.ytp-unmute,.ytp-unmute-button,.ytp-muted-autoplay-button,.ytm-muted-autoplay-overlay button';
   var UNMUTE_TEXT = /^\s*(включить звук|нажмите,?\s*чтобы включить звук|unmute|tap to unmute)\s*$/i;
   var userMuted = false;
-  var lastUnmuteVid = '';
+  var lastUnmuteVid = null;
+  // Limited attempts per video: YouTube re-mutes some players, and an unlimited
+  // volumechange -> unmute -> volumechange ping-pong would peg the page's main thread.
+  var unmuteBudget = 0;
+  var wasAdShowing = false;
   document.addEventListener('click', function (e) {
     if (!e.isTrusted) return;
     var t = e.target && e.target.closest && e.target.closest('.ytp-mute-button');
-    if (!t) return;
-    var v = getVideo();
-    if (v) userMuted = !v.muted;
+    if (t) {
+      var v = getVideo();
+      if (v) {
+        userMuted = !v.muted;
+        lastUnmuteVid = videoId();
+      }
+    }
+    if (!userMuted) unmuteBudget = 8;
   }, true);
+  document.addEventListener('touchend', function (e) {
+    if (!e.isTrusted || userMuted) return;
+    unmuteBudget = 8;
+  }, { passive: true, capture: true });
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
@@ -222,11 +242,8 @@ object Scripts {
     return null;
   }
 
-  // Limited attempts per video: YouTube re-mutes some players, and an unlimited
-  // volumechange -> unmute -> volumechange ping-pong would peg the page's main thread.
-  var unmuteBudget = 0;
   function unmute() {
-    // Only the real watch/shorts player: feed previews are muted on purpose.
+    // Only the real watch/shorts/live/embed player: feed previews are muted on purpose.
     if (!isPlayerPage()) return;
     var v = getVideo();
     if (!v) return;
@@ -234,18 +251,31 @@ object Scripts {
     if (id !== lastUnmuteVid) {
       lastUnmuteVid = id;
       userMuted = false;
+      wasAdShowing = false;
       unmuteBudget = 8;
     }
     // Fast path: already audible and no explicit unmute overlay present -> avoid forced layout.
     var quickBtn = document.querySelector(UNMUTE_SEL);
     if (!v.muted && v.volume > 0 && !quickBtn) return;
-    if (unmuteBudget <= 0) return;
-    unmuteBudget--;
-    unmuteCalls++;
 
     var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
-    if (player && player.classList.contains('ad-showing')) return;
-    var btn = (quickBtn && isVisible(quickBtn)) ? quickBtn : findUnmuteButton(player);
+    if (player && player.classList.contains('ad-showing')) {
+      wasAdShowing = true;
+      return;
+    }
+    if (wasAdShowing) {
+      wasAdShowing = false;
+      unmuteBudget = 8;
+    }
+    if (unmuteBudget <= 0) return;
+
+    var quickVisible = !!(quickBtn && isVisible(quickBtn));
+    if (userMuted && !quickVisible) return;
+    var btn = quickVisible ? quickBtn : findUnmuteButton(player);
+    if (!v.muted && v.volume > 0 && !btn) return;
+
+    unmuteBudget--;
+    unmuteCalls++;
     if (btn) {
       userMuted = false;
       try { btn.click(); } catch (e) {}
@@ -733,6 +763,7 @@ object Scripts {
   };
   window.__ytbgSetVisible = function (visible) {
     if (visible) {
+      if (window.__ytbgResetLag) window.__ytbgResetLag();
       boundsDirty = true;
       if (!timer) startAmbientTimer();
     } else {

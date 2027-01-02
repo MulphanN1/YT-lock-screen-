@@ -352,7 +352,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
                 }
-                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
+                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient, noFeedPreview), null)
                 // A fresh page has lost the skip segments: load them again for the next video.
                 lastVideoId = null
                 videosSinceLoad = 0
@@ -424,7 +424,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
                     if (isWatchUrl(it)) lastWatchUrl = it
                     trackSignIn(Uri.parse(it))
                 }
-                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient), null)
+                if (injectOnPageLoad) view.evaluateJavascript(Scripts.page(adBlock, ambient, noFeedPreview), null)
                 view.evaluateJavascript(
                     Scripts.visible(started) +
                         Scripts.ambientStrength(ambientStrength) +
@@ -480,7 +480,11 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     private fun installPageScript() {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         pageScript?.remove()
-        pageScript = WebViewCompat.addDocumentStartJavaScript(webView, Scripts.page(adBlock, ambient), setOf("*"))
+        pageScript = WebViewCompat.addDocumentStartJavaScript(
+            webView,
+            Scripts.page(adBlock, ambient, noFeedPreview),
+            setOf("*"),
+        )
         injectOnPageLoad = false
     }
 
@@ -549,7 +553,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
     }
 
     private fun isWatchUrl(url: String?): Boolean =
-        url != null && ("/watch" in url || "/shorts/" in url)
+        url != null && ("/watch" in url || "/shorts/" in url || "/live/" in url || "/embed/" in url)
 
     /**
      * Opens the current video in a new page at the same second. The old page is thrown
@@ -620,6 +624,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         val newNoFeedPreview = Prefs.isNoFeedPreview(this)
         if (newNoFeedPreview != noFeedPreview) {
             noFeedPreview = newNoFeedPreview
+            installPageScript()
             webView.evaluateJavascript(Scripts.feedPreview(noFeedPreview), null)
         }
         val newRendererImportant = Prefs.isRendererImportant(this)
