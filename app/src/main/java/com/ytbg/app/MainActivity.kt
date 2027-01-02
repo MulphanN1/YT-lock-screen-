@@ -1159,6 +1159,7 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         /** "#rrggbb,#rrggbb,#rrggbb": left, middle and right of the top of the video; "" for no glow. */
         @JavascriptInterface
         fun onAmbient(colors: String) {
+            if (colors.length > MAX_AMBIENT_COLORS_LENGTH) return
             val parsed = try {
                 colors.split(',').map { Color.parseColor(it.trim()) }.takeIf { it.size == 3 }?.toIntArray()
             } catch (e: IllegalArgumentException) {
@@ -1210,6 +1211,9 @@ class MainActivity : AppCompatActivity(), PlayerBridge.Controller, PlayerBridge.
         /** Guardrails against reload storms on persistently flaky connections. */
         private const val STALL_RELOAD_COOLDOWN_MS = 25_000L
         private const val MAX_STALL_RELOADS_PER_VIDEO = 3
+
+        /** Upper bound on the "#rrggbb,#rrggbb,#rrggbb" payload accepted by [JsBridge.onAmbient]. */
+        private const val MAX_AMBIENT_COLORS_LENGTH = 64
 
         /** Parses the array built by the page script's state(); null when there is no player. */
         private fun parsePlaybackState(json: String?): PlaybackInfo? {
