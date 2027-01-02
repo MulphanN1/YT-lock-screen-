@@ -3,6 +3,8 @@ package com.ytbg.app
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -22,6 +24,8 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -34,7 +38,6 @@ object AppUpdater {
     const val CURRENT_BUILD: Int = BuildConfig.BUILD_NUMBER
 
     private const val RELEASES_API = "https://api.github.com/repos/MulphanN1/YT-lock-screen-/releases/latest"
-    private const val FALLBACK_APK_URL = "https://github.com/MulphanN1/YT-lock-screen-/releases/latest/download/YT-Fon.apk"
     private const val APK_ASSET_NAME = "YT-Fon.apk"
     private const val UPDATES_DIR = "updates"
 
@@ -46,6 +49,7 @@ object AppUpdater {
     private const val BYTES_PER_MB = 1024.0 * 1024.0
 
     private val BUILD_TAG_REGEX = Regex("build-(\\d+)")
+    private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
 
     private val executor = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -288,20 +292,21 @@ object AppUpdater {
             val title = json.optString("name").ifBlank { tag }
             val notes = cleanNotes(json.optString("body"))
 
-            var apkUrl = FALLBACK_APK_URL
+            var apkUrl: String? = null
             var sizeBytes = 0L
             val assets = json.optJSONArray("assets")
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val asset = assets.getJSONObject(i)
                     if (asset.optString("name") == APK_ASSET_NAME) {
-                        apkUrl = asset.optString("browser_download_url").ifBlank { FALLBACK_APK_URL }
+                        apkUrl = asset.optString("browser_download_url").ifBlank { null }
                         sizeBytes = asset.optLong("size", 0L)
                         break
                     }
                 }
             }
-            Release(buildNumber, tag, title, notes, apkUrl, sizeBytes)
+            val resolvedApkUrl = apkUrl?.takeIf(::isAllowedApkUrl) ?: return null
+            Release(buildNumber, tag, title, notes, resolvedApkUrl, sizeBytes)
         } catch (e: Exception) {
             null
         } finally {
@@ -344,7 +349,7 @@ object AppUpdater {
                     }
                 }
             }
-            if (cancelled.get() || !isValidApk(temp)) {
+            if (cancelled.get() || !isValidApk(context, temp, release)) {
                 temp.delete()
                 return null
             }
@@ -365,30 +370,90 @@ object AppUpdater {
     private fun openWithRedirects(startUrl: String): HttpURLConnection? {
         var current = URL(startUrl)
         repeat(MAX_REDIRECTS + 1) {
-            val connection = (current.openConnection() as HttpURLConnection).apply {
-                connectTimeout = DOWNLOAD_TIMEOUT_MS
-                readTimeout = DOWNLOAD_TIMEOUT_MS
-                instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "YT-Fon/${BuildConfig.VERSION_NAME}")
+            if (!current.protocol.equals("https", ignoreCase = true) || current.host.isNullOrBlank()) {
+                return null
             }
-            val code = connection.responseCode
-            if (code in setOf(301, 302, 303, 307, 308)) {
-                val location = connection.getHeaderField("Location")
+            val connection = (current.openConnection() as? HttpURLConnection) ?: return null
+            val redirectLocation = try {
+                connection.connectTimeout = DOWNLOAD_TIMEOUT_MS
+                connection.readTimeout = DOWNLOAD_TIMEOUT_MS
+                connection.instanceFollowRedirects = false
+                connection.setRequestProperty("User-Agent", "YT-Fon/${BuildConfig.VERSION_NAME}")
+                val code = connection.responseCode
+                if (code in REDIRECT_CODES) {
+                    val location = connection.getHeaderField("Location")
+                    connection.disconnect()
+                    location
+                } else {
+                    return connection
+                }
+            } catch (e: Exception) {
                 connection.disconnect()
-                if (location.isNullOrBlank()) return null
-                current = URL(current, location)
-            } else {
-                return connection
+                throw e
             }
+            if (redirectLocation.isNullOrBlank()) return null
+            current = URL(current, redirectLocation)
         }
         return null
     }
 
-    private fun isValidApk(file: File): Boolean {
+    private fun isAllowedApkUrl(rawUrl: String): Boolean = try {
+        val url = URL(rawUrl)
+        val host = url.host.lowercase(Locale.ROOT)
+        url.protocol.equals("https", ignoreCase = true) &&
+            url.userInfo.isNullOrEmpty() &&
+            (host == "github.com" || host.endsWith(".githubusercontent.com"))
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun isValidApk(context: Context, file: File, release: Release): Boolean {
         if (!file.exists() || file.length() < MIN_APK_BYTES) return false
+        if (release.sizeBytes > 0L && file.length() != release.sizeBytes) return false
         val magic = ByteArray(2)
         val read = FileInputStream(file).use { it.read(magic) }
-        return read == 2 && magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte()
+        if (read != 2 || magic[0] != 0x50.toByte() || magic[1] != 0x4B.toByte()) return false
+        return hasMatchingSignature(context, file)
+    }
+
+    /** Fails closed unless the downloaded APK is signed by the same key as the installed app. */
+    private fun hasMatchingSignature(context: Context, apkFile: File): Boolean = try {
+        val pm = context.packageManager
+        @Suppress("DEPRECATION")
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            PackageManager.GET_SIGNATURES
+        }
+        @Suppress("DEPRECATION")
+        val archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags) ?: return false
+        if (archiveInfo.packageName != context.packageName) return false
+        @Suppress("DEPRECATION")
+        val installedInfo = pm.getPackageInfo(context.packageName, flags)
+        if (versionCodeOf(archiveInfo) < versionCodeOf(installedInfo)) return false
+        val archiveDigests = signingCertDigests(archiveInfo)
+        val installedDigests = signingCertDigests(installedInfo)
+        archiveDigests.isNotEmpty() && installedDigests.isNotEmpty() && archiveDigests == installedDigests
+    } catch (e: Exception) {
+        false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun versionCodeOf(info: PackageInfo): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
+
+    private fun signingCertDigests(packageInfo: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            packageInfo.signingInfo?.apkContentsSigners
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.signatures
+        } ?: return emptySet()
+        if (signatures.isEmpty()) return emptySet()
+        val digest = MessageDigest.getInstance("SHA-256")
+        return signatures.mapTo(mutableSetOf()) { signature ->
+            digest.digest(signature.toByteArray()).joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
+        }
     }
 
     private fun cleanNotes(raw: String?): String? {
